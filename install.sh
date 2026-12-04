@@ -68,6 +68,7 @@ fi
 # ---------------------------------------------------------------------
 AP_SSID="${AP_SSID:-}"; AP_IP="${AP_IP:-}"; AP_CHANNEL="${AP_CHANNEL:-}"
 HOTSPOT="${HOTSPOT:-}"; FFMPEG_FILE=""; SKIP_FFMPEG=0; ASSUME_YES="${ASSUME_YES:-0}"
+NEED_PKGS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --ssid) AP_SSID="${2:-}"; shift 2 ;;
@@ -161,8 +162,18 @@ LEGACY=0
 # 2) 핫스팟 설정 받기
 # ---------------------------------------------------------------------
 step "2/7 차량용 핫스팟"
-HOME_SSID=$(iw dev wlan0 info 2>/dev/null | awk '/^[ \t]*ssid / {sub(/^[ \t]*ssid /,""); print; exit}' || true)
-HOME_CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/ {print $2; exit}' || true)
+HOME_SSID=""; HOME_CH=""
+if command -v iw >/dev/null; then
+  HOME_SSID=$(iw dev wlan0 info 2>/dev/null | awk '/^[ \t]*ssid / {sub(/^[ \t]*ssid /,""); print; exit}' || true)
+  HOME_CH=$(iw dev wlan0 info 2>/dev/null | awk '/channel/ {print $2; exit}' || true)
+elif command -v nmcli >/dev/null; then
+  # iw 가 없으면 NetworkManager 로 확인 (출력 형식: *:SSID:채널, SSID 안의 : 는 \: 로 표시됨)
+  line=$(nmcli -t -f IN-USE,SSID,CHAN device wifi list ifname wlan0 --rescan no 2>/dev/null | grep -m1 '^\*:' || true)
+  if [ -n "$line" ]; then
+    HOME_CH=${line##*:}; s=${line#\*:}; s=${s%:*}; HOME_SSID=${s//\\:/:}
+  fi
+fi
+[[ "$HOME_CH" =~ ^[0-9]+$ ]] || HOME_CH=""
 HOME_NET=$(ip -4 -o addr show dev wlan0 2>/dev/null | awk '{print $4; exit}' || true)
 say "  집 Wi-Fi(wlan0): ${HOME_SSID:-연결 안 됨}  채널: ${HOME_CH:-?}  주소: ${HOME_NET:-없음}"
 
@@ -182,8 +193,14 @@ if [ -z "$HOTSPOT" ]; then
 fi
 
 if [ "$HOTSPOT" = yes ]; then
-  for c in nmcli iw nft; do command -v "$c" >/dev/null || die "핫스팟에 필요한 명령이 없습니다: $c  (--no-hotspot 으로 플레이어만 설치할 수 있습니다)"; done
+  command -v nmcli >/dev/null || die "NetworkManager(nmcli)가 없습니다. Bookworm 기반 TeslaUSB 이미지가 필요합니다.
+--no-hotspot 으로 플레이어만 설치할 수 있습니다."
   [ -d "$NMDIR" ] || die "NetworkManager 설정 폴더가 없습니다 ($NMDIR). --no-hotspot 으로 플레이어만 설치할 수 있습니다."
+  # 없으면 설치 단계에서 apt 로 설치 (TeslaUSB 설치 과정에서 빠질 수 있음)
+  command -v iw >/dev/null || NEED_PKGS="$NEED_PKGS iw"
+  command -v nft >/dev/null || NEED_PKGS="$NEED_PKGS nftables"
+  command -v dnsmasq >/dev/null || NEED_PKGS="$NEED_PKGS dnsmasq-base"
+  NEED_PKGS=${NEED_PKGS# }
   cat <<'EOT'
 
   ┌───────────────────────── 반드시 읽어 주세요 ─────────────────────────┐
@@ -237,6 +254,7 @@ if [ "$HOTSPOT" = yes ]; then
   say "  핫스팟        : $AP_SSID  (비밀번호 없음)"
   say "  핫스팟 주소   : $AP_IP   →  플레이어: http://$AP_IP:$PORT"
   say "  핫스팟 채널   : $AP_CHANNEL"
+  [ -n "$NEED_PKGS" ] && say "  추가 패키지   : $NEED_PKGS  (apt 로 설치)"
 else
   say "  핫스팟        : 설정 안 함"
 fi
@@ -406,6 +424,35 @@ ok "플레이어 설치: $APP_DIR"
 # ---------------------------------------------------------------------
 if [ "$HOTSPOT" = yes ]; then
   step "7/7 핫스팟·방화벽 설정"
+
+  if [ -n "$NEED_PKGS" ]; then
+    say "  필요한 패키지 설치: $NEED_PKGS"
+    # shellcheck disable=SC2086
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y $NEED_PKGS; then
+      apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y $NEED_PKGS \
+        || die "패키지 설치에 실패했습니다: $NEED_PKGS  (인터넷 연결 확인 후 다시 실행하세요)"
+    fi
+    for c in iw nft dnsmasq; do command -v "$c" >/dev/null || die "핫스팟에 필요한 명령이 없습니다: $c"; done
+    ok "패키지 설치: $NEED_PKGS"
+  fi
+
+  # 핫스팟(ipv4 shared)의 DHCP(dnsmasq)는 /var/lib/NetworkManager 에 임대 파일을 씁니다.
+  # TeslaUSB 는 AP_SSID 를 설정했을 때만 이 폴더를 /mutable 로 옮기므로,
+  # 그대로 두면 읽기 전용 루트에서 DHCP 가 시작되지 못해 접속 기기가 IP 를 받지 못합니다.
+  NM_STATE=/var/lib/NetworkManager
+  NM_STATE_M=/mutable/var/lib/NetworkManager
+  mkdir -p "$NM_STATE_M"
+  if [ -L "$NM_STATE" ]; then
+    ok "NetworkManager 상태 폴더: 이미 /mutable 사용 중"
+  else
+    if [ -d "$NM_STATE" ]; then
+      cp -a "$NM_STATE/." "$NM_STATE_M/"
+      rm -rf "$NM_STATE"
+    fi
+    ln -s "$NM_STATE_M" "$NM_STATE"
+    ok "NetworkManager 상태 폴더를 $NM_STATE_M 로 옮김 (읽기 전용 루트에서도 핫스팟 DHCP 동작)"
+  fi
+
   cp -a "$NMDIR" "$BK/" 2>/dev/null || true
   python3 - "$NMDIR" "$AP_SSID" "$AP_IP/24" "$AP_CHANNEL" "$BK" "$AP_PROFILE_ID" <<'PYEOF'
 import configparser, glob, os, shutil, sys, uuid
