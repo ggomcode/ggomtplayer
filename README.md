@@ -98,7 +98,7 @@ ssh pi@teslausb.local
 ```
 
 - 처음 접속할 때 `Are you sure you want to continue connecting` 이 나오면 `yes` 입력
-- 비밀번호: **`raspberry`** (기본값)
+- 기본 아이디 / 비밀번호: **`pi`** / **`raspberry`** (TeslaUSB 이미지 기본값. 비밀번호는 입력해도 화면에 표시되지 않습니다)
 - 접속되면 화면 앞부분이 `pi@teslausb:~ $` 로 바뀝니다. 이제부터 입력하는 명령은 Pi 에서 실행됩니다.
 - 기본 비밀번호는 바꾸는 것을 권장합니다: `passwd`
 - `teslausb.local` 로 접속이 안 되면, 공유기 관리 화면에서 Pi 의 IP 주소를 찾아 `ssh pi@192.168.x.x` 로 접속하세요.
