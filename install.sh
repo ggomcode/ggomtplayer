@@ -301,7 +301,8 @@ fi
 # ---------------------------------------------------------------------
 step "5/7 FFmpeg (MP3 변환)"
 mkdir -p "$DATA_DIR/tools" "$LIB_DIR/MV" "$LIB_DIR/mp3"
-ffmpeg_ok() { [ -x "$1" ] && "$1" -hide_banner -encoders 2>/dev/null | grep -q libmp3lame; }
+# grep -q 는 찾는 즉시 끝나 ffmpeg 가 SIGPIPE 로 실패하고, pipefail 때문에 '없음'으로 오판함 → 끝까지 읽음
+ffmpeg_ok() { [ -x "$1" ] && "$1" -hide_banner -encoders 2>/dev/null | grep libmp3lame >/dev/null; }
 if [ "$SKIP_FFMPEG" = 1 ]; then
   warn "건너뜀. MV 를 MP3 로 바꾸는 기능은 동작하지 않습니다."
 elif [ -n "$FFMPEG_FILE" ]; then
