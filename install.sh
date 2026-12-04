@@ -10,8 +10,8 @@
 #
 #  설치 (Pi 에서):
 #    curl -fsSL https://raw.githubusercontent.com/ggomcode/ggomtplayer/main/install.sh | sudo bash
-#  또는
-#    git clone https://github.com/ggomcode/ggomtplayer && cd ggomtplayer && sudo bash install.sh
+#  (TeslaUSB 이미지에는 git 이 없고 루트가 읽기 전용이라 git clone 방식은 쓰지 않습니다.
+#   이미 내려받은 저장소가 있다면: sudo bash install.sh)
 #
 #  옵션:
 #    --ssid NAME       핫스팟 이름 (기본: ggomtplayer)
