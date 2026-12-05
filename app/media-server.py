@@ -1,5 +1,5 @@
 import os, json, urllib.parse, uuid, shutil, re, html
-import hashlib, hmac, secrets, threading, time
+import hashlib, hmac, secrets, threading, time, subprocess, shlex
 from http.server import ThreadingHTTPServer as HTTPServer, SimpleHTTPRequestHandler
 
 # ggomtplayer - web media player for TeslaUSB (https://github.com/ggomcode/ggomtplayer)
@@ -374,6 +374,173 @@ def dashcam_event_detail(rel):
         "event": info,
         "thumb": os.path.isfile(os.path.join(path, "thumb.png")),
     }
+
+# ---------------------------------------------------------------------
+# 집 Wi-Fi 바꾸기 (파일 관리 화면, PIN 필요)
+#  - 이사·공유기 교체로 집 Wi-Fi 가 바뀌면 SSH 로 들어갈 길이 없어진다 (핫스팟은 SSH 차단).
+#    그래서 휴대폰을 핫스팟에 연결해 파일 관리 화면에서 바꿀 수 있게 한다.
+#  - Pi 의 Wi-Fi 칩은 하나라서 핫스팟 채널 = 집 Wi-Fi 채널이어야 한다.
+#    새 Wi-Fi 를 검색해 찾은 채널로 핫스팟 채널도 바꾸고, 재시작해 적용한다.
+#  - 루트가 읽기 전용이므로 저장 전에 TeslaUSB 의 remountfs_rw 를 실행한다 (재부팅하면 다시 잠김).
+# ---------------------------------------------------------------------
+NMCLI = shlex.split(os.environ.get("GGOMT_NMCLI", "nmcli"))
+REMOUNT_RW = os.environ.get("GGOMT_REMOUNT_RW", "/root/bin/remountfs_rw")
+REBOOT_CMD = shlex.split(os.environ.get("GGOMT_REBOOT_CMD", "systemctl reboot"))
+AP_PROFILE_ID = os.environ.get("GGOMT_AP_PROFILE", "ggomtplayer AP")
+HOME_PROFILE_ID = "ggomtplayer home"
+WIFI_IFACE = "wlan0"
+_wifi_lock = threading.Lock()
+
+
+def _nm(*args, timeout=30):
+    r = subprocess.run(NMCLI + list(args), capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "nmcli 오류").strip())
+    return r.stdout
+
+
+def _split_terse(line):
+    """nmcli -t 출력 한 줄을 나눈다 (값 안의 ':' 는 '\\:' 로 이스케이프되어 있다)."""
+    out, cur, i = [], "", 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cur += line[i + 1]
+            i += 2
+            continue
+        if ch == ":":
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    out.append(cur)
+    return out
+
+
+def _ap_ssid():
+    try:
+        return _nm("-g", "802-11-wireless.ssid", "connection", "show", AP_PROFILE_ID).strip()
+    except Exception:
+        return ""
+
+
+def wifi_status():
+    st = {"connected": "", "channel": None, "address": "", "saved": [],
+          "ap_ssid": _ap_ssid(), "ap_channel": None}
+    try:
+        for line in _nm("-t", "-f", "ACTIVE,SSID,CHAN", "device", "wifi", "list",
+                        "ifname", WIFI_IFACE, "--rescan", "no").splitlines():
+            f = _split_terse(line)
+            if len(f) >= 3 and f[0] == "yes":
+                st["connected"] = f[1]
+                st["channel"] = int(f[2]) if f[2].isdigit() else None
+                break
+    except Exception:
+        pass
+    try:
+        st["address"] = _nm("-g", "IP4.ADDRESS", "device", "show", WIFI_IFACE).strip().split("|")[0].split("/")[0]
+    except Exception:
+        pass
+    try:
+        for line in _nm("-t", "-f", "NAME,TYPE", "connection", "show").splitlines():
+            f = _split_terse(line)
+            if len(f) >= 2 and f[1] == "802-11-wireless" and f[0] != AP_PROFILE_ID:
+                try:
+                    ssid = _nm("-g", "802-11-wireless.ssid", "connection", "show", f[0]).strip()
+                except Exception:
+                    ssid = ""
+                st["saved"].append(ssid or f[0])
+    except Exception:
+        pass
+    try:
+        ch = _nm("-g", "802-11-wireless.channel", "connection", "show", AP_PROFILE_ID).strip()
+        st["ap_channel"] = int(ch) if ch.isdigit() and int(ch) > 0 else None
+    except Exception:
+        pass
+    return st
+
+
+def wifi_scan():
+    """주변 2.4GHz Wi-Fi 목록 (SSID 별로 가장 강한 것 하나, 신호 순)."""
+    try:
+        out = _nm("-t", "-f", "SSID,CHAN,SIGNAL,SECURITY", "device", "wifi", "list",
+                  "ifname", WIFI_IFACE, "--rescan", "yes", timeout=40)
+    except Exception:
+        # 핫스팟이 켜져 있으면 새로 검색을 거절할 때가 있다: 최근 결과라도 쓴다
+        out = _nm("-t", "-f", "SSID,CHAN,SIGNAL,SECURITY", "device", "wifi", "list",
+                  "ifname", WIFI_IFACE, "--rescan", "no")
+    ap = _ap_ssid()
+    best = {}
+    for line in out.splitlines():
+        f = _split_terse(line)
+        if len(f) < 4 or not f[0] or f[0] == ap:
+            continue
+        if not f[1].isdigit() or not (1 <= int(f[1]) <= 14):
+            continue  # 5GHz 는 Pi Zero 2 W 가 쓸 수 없다
+        sig = int(f[2]) if f[2].isdigit() else 0
+        if f[0] not in best or sig > best[f[0]]["signal"]:
+            best[f[0]] = {"ssid": f[0], "channel": int(f[1]), "signal": sig,
+                          "secured": bool(f[3].strip() and f[3].strip() != "--")}
+    return sorted(best.values(), key=lambda n: -n["signal"])
+
+
+def validate_wifi_input(ssid, password, channel):
+    if not isinstance(ssid, str) or not (1 <= len(ssid.encode("utf-8")) <= 32):
+        raise ValueError("Wi-Fi 이름은 1~32바이트여야 합니다.")
+    if any(ord(c) < 32 for c in ssid):
+        raise ValueError("Wi-Fi 이름에 쓸 수 없는 문자가 있습니다.")
+    if not isinstance(password, str):
+        raise ValueError("비밀번호가 올바르지 않습니다.")
+    if password and not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
+        raise ValueError("Wi-Fi 비밀번호는 8~63자입니다 (비밀번호 없는 Wi-Fi 는 비워 두세요).")
+    if channel is not None and (not isinstance(channel, int) or not (1 <= channel <= 13)):
+        raise ValueError("채널은 1~13 이어야 합니다.")
+
+
+def apply_home_wifi(ssid, password, channel):
+    """새 집 Wi-Fi 저장, 기존 집 Wi-Fi 삭제, 핫스팟 채널 맞추기. 재부팅은 호출한 쪽에서."""
+    validate_wifi_input(ssid, password, channel)
+    with _wifi_lock:
+        if REMOUNT_RW and os.path.exists(REMOUNT_RW):
+            subprocess.run([REMOUNT_RW], capture_output=True, timeout=30)
+        old = []
+        for line in _nm("-t", "-f", "NAME,UUID,TYPE", "connection", "show").splitlines():
+            f = _split_terse(line)
+            if len(f) >= 3 and f[2] == "802-11-wireless" and f[0] != AP_PROFILE_ID:
+                old.append(f[1])
+        tmp_name = HOME_PROFILE_ID + " new"
+        args = ["connection", "add", "type", "wifi", "ifname", WIFI_IFACE,
+                "con-name", tmp_name, "ssid", ssid,
+                "connection.autoconnect", "yes",
+                "connection.autoconnect-priority", "10",
+                "802-11-wireless.powersave", "2"]
+        if password:
+            args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]
+        _nm(*args)
+        # 새 프로필을 만든 뒤에 예전 것을 지운다 (만들다 실패하면 예전 것이 남도록)
+        for uuid_ in old:
+            try:
+                _nm("connection", "delete", "uuid", uuid_)
+            except Exception:
+                pass
+        _nm("connection", "modify", tmp_name, "connection.id", HOME_PROFILE_ID)
+        ap_changed = False
+        if channel:
+            try:
+                _nm("connection", "modify", AP_PROFILE_ID, "802-11-wireless.channel", str(channel))
+                ap_changed = True
+            except Exception:
+                pass  # 핫스팟 없이 설치한 경우
+        return {"ok": True, "ssid": ssid, "channel": channel, "ap_channel_changed": ap_changed}
+
+
+def reboot_soon(delay=3):
+    def run():
+        time.sleep(delay)
+        subprocess.run(REBOOT_CMD, capture_output=True)
+    threading.Thread(target=run, daemon=True).start()
+
 
 HTML_TEMPLATE = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
@@ -804,11 +971,14 @@ video{
 }
 .seek-wrap{
   flex:1;
-  height:28px;
+  height:40px;
   display:flex;
   align-items:center;
   cursor:pointer;
   position:relative;
+  touch-action:none;
+  user-select:none;
+  -webkit-user-select:none;
 }
 .seek-track{
   width:100%;
@@ -1922,31 +2092,55 @@ function togglePlayPause() {
 
 const seekWrap = document.getElementById('seek-wrap');
 let isSeeking = false;
+let seekRatio = null;
 
-function jumpToPointer(clientX) {
-  if (!v.duration || !isFinite(v.duration)) return;
+// 끄는 동안에는 막대와 시간 표시만 움직이고, 손을 뗄 때 한 번만 재생 위치를 바꾼다.
+// (움직일 때마다 바꾸면 그때마다 Pi 에 파일을 새로 요청해서 끌기가 멈칫거린다)
+function pointerRatio(clientX) {
   const rect = seekWrap.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  v.currentTime = ratio * v.duration;
+  return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+}
+
+function showSeek(ratio) {
   document.getElementById('seek-fill').style.width = (ratio * 100) + "%";
+  document.getElementById('time-txt').textContent =
+    `${fmtTime(ratio * v.duration)} / ${fmtTime(v.duration)}`;
+}
+
+function endSeek(commit) {
+  if (!isSeeking) return;
+  isSeeking = false;
+  if (commit && seekRatio !== null && v.duration && isFinite(v.duration)) {
+    v.currentTime = seekRatio * v.duration;
+  }
+  seekRatio = null;
 }
 
 seekWrap.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
+  if (!v.duration || !isFinite(v.duration)) return;
+  e.preventDefault();
   isSeeking = true;
-  seekWrap.setPointerCapture(e.pointerId);
-  jumpToPointer(e.clientX);
+  try { seekWrap.setPointerCapture(e.pointerId); } catch (err) {}
+  seekRatio = pointerRatio(e.clientX);
+  showSeek(seekRatio);
 });
 seekWrap.addEventListener('pointermove', (e) => {
   if (!isSeeking) return;
-  jumpToPointer(e.clientX);
+  e.preventDefault();
+  seekRatio = pointerRatio(e.clientX);
+  showSeek(seekRatio);
 });
 seekWrap.addEventListener('pointerup', (e) => {
-  if (isSeeking) {
-    isSeeking = false;
-    seekWrap.releasePointerCapture(e.pointerId);
-  }
+  if (!isSeeking) return;
+  seekRatio = pointerRatio(e.clientX);
+  endSeek(true);
+  try { seekWrap.releasePointerCapture(e.pointerId); } catch (err) {}
 });
+// 브라우저가 드래그를 가로채면(스크롤 등) 마지막 위치로 옮기고 끝낸다
+seekWrap.addEventListener('pointercancel', () => endSeek(true));
+seekWrap.addEventListener('lostpointercapture', () => endSeek(true));
+seekWrap.addEventListener('click', (e) => e.stopPropagation());
 
 function fmtTime(sec) {
   if (!sec || !isFinite(sec)) return "00:00";
@@ -1958,12 +2152,11 @@ function fmtTime(sec) {
 v.addEventListener('timeupdate', () => {
   const fill = document.getElementById('seek-fill');
   const tTxt = document.getElementById('time-txt');
-  if (!isSeeking) {
-    if (v.duration && isFinite(v.duration)) {
-      fill.style.width = ((v.currentTime / v.duration) * 100) + "%";
-    } else {
-      fill.style.width = "0%";
-    }
+  if (isSeeking) return;  // 끄는 동안에는 손가락 위치를 보여 준다
+  if (v.duration && isFinite(v.duration)) {
+    fill.style.width = ((v.currentTime / v.duration) * 100) + "%";
+  } else {
+    fill.style.width = "0%";
   }
   tTxt.textContent = `${fmtTime(v.currentTime)} / ${fmtTime(v.duration)}`;
 });
@@ -2399,6 +2592,11 @@ input.pin{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px;
 .warn{background:#4a3410;border:1px solid #a8741a;color:#ffd58a;border-radius:10px;padding:12px 14px;margin:14px 0;line-height:1.5}
 .msg{margin-top:10px;color:#ff9b9b;white-space:pre-wrap}
 .panel h3{margin-top:0}
+input.text{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px;padding:11px;font-size:15px;width:min(360px,100%)}
+.wifi-item{padding:11px 10px;border:1px solid #333;border-radius:8px;margin:5px 0;cursor:pointer;display:flex;gap:10px;align-items:center}
+.wifi-item:hover{background:#252a31}
+.wifi-item.on{background:#263b68;border-color:#3e6ae1}
+.wifi-item .meta{margin-left:auto;color:#aaa;font-size:12px;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -2438,6 +2636,34 @@ input.pin{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px;
   <div class="small" style="margin-top:8px">새 PIN 은 숫자 6자리입니다. 잊으면 SSH 로 초기화해야 하니 적어 두세요.</div>
   <div id="pinChangeMsg" class="msg"></div>
 </div>
+<div id="wifiPanel" class="panel" hidden>
+  <h3>집 Wi-Fi 바꾸기</h3>
+  <div id="wifiStatus" class="small">불러오는 중...</div>
+  <div class="small" style="margin-top:10px">
+    이사하거나 공유기를 바꿨을 때 씁니다. <b>새 집에서</b> 휴대폰을 핫스팟에 연결한 상태로 하세요.<br>
+    • 5GHz Wi-Fi 는 쓸 수 없습니다 (2.4GHz 만 목록에 나옵니다).<br>
+    • 저장하면 <b>기존 집 Wi-Fi 설정은 지워지고</b>, 핫스팟 채널이 새 Wi-Fi 채널로 바뀝니다.
+      공유기의 2.4GHz 채널은 "자동" 이 아닌 고정값으로 두세요.<br>
+    • 저장하면 Pi 가 다시 시작합니다 (약 2분). 그동안 핫스팟이 꺼집니다.
+  </div>
+  <div class="toolbar" style="margin-top:12px">
+    <button onclick="scanWifi()">주변 Wi-Fi 검색</button>
+    <button onclick="toggleWifiPanel(false)">닫기</button>
+  </div>
+  <div id="wifiList" style="margin-top:10px"></div>
+  <div class="toolbar" style="margin-top:10px">
+    <input id="wifiSsid" class="text" type="text" autocomplete="off" placeholder="Wi-Fi 이름 (목록에서 고르거나 직접 입력)">
+    <input id="wifiChannel" type="hidden">
+  </div>
+  <div class="toolbar" style="margin-top:8px">
+    <input id="wifiPass" class="text" type="password" autocomplete="off" placeholder="Wi-Fi 비밀번호">
+    <label class="convert-option"><input type="checkbox" onchange="document.getElementById('wifiPass').type = this.checked ? 'text' : 'password'"> 비밀번호 보기</label>
+  </div>
+  <div class="toolbar" style="margin-top:10px">
+    <button class="primary" onclick="saveWifi()">저장하고 다시 시작</button>
+  </div>
+  <div id="wifiMsg" class="msg"></div>
+</div>
 <div class="panel">
   <div class="toolbar">
     <select id="root" onchange="changeRoot()">
@@ -2452,6 +2678,7 @@ input.pin{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px;
     </label>
     <button onclick="refresh()">새로고침</button>
     <button onclick="togglePinPanel(true)">PIN 변경</button>
+    <button onclick="toggleWifiPanel(true)">집 Wi-Fi</button>
     <span id="selectionCount" class="small">항목을 길게 눌러 선택</span>
     <button id="moveBtn" onclick="moveSelected()" hidden>이동</button>
     <button id="renameBtn" onclick="renameSelected()" hidden>이름 변경</button>
@@ -2585,6 +2812,112 @@ async function changePin(){
       "PIN 을 바꿨습니다. 새 PIN 을 잊지 않게 적어 두세요.";
   }catch(e){
     if(document.getElementById("pinGate").hidden) msg.textContent = "오류: " + e.message;
+  }
+}
+
+// ---- 집 Wi-Fi 바꾸기 ----
+function toggleWifiPanel(open){
+  document.getElementById("wifiPanel").hidden = !open;
+  document.getElementById("wifiMsg").textContent = "";
+  document.getElementById("wifiMsg").style.color = "";
+  if(open){
+    document.getElementById("wifiList").innerHTML = "";
+    document.getElementById("wifiSsid").value = "";
+    document.getElementById("wifiPass").value = "";
+    document.getElementById("wifiChannel").value = "";
+    loadWifiStatus();
+  }
+}
+
+async function loadWifiStatus(){
+  const box = document.getElementById("wifiStatus");
+  box.textContent = "불러오는 중...";
+  try{
+    const r = await apiFetch("/api/manage/wifi");
+    const d = await readJson(r);
+    if(!r.ok) throw new Error(d.error || "상태를 불러오지 못했습니다.");
+    const lines = [];
+    lines.push("지금 연결된 집 Wi-Fi: " + (d.connected
+      ? d.connected + (d.channel ? " (채널 " + d.channel + ")" : "") + (d.address ? ", 주소 " + d.address : "")
+      : "없음"));
+    lines.push("저장된 집 Wi-Fi: " + (d.saved && d.saved.length ? d.saved.join(", ") : "없음"));
+    if(d.ap_ssid) lines.push("핫스팟: " + d.ap_ssid + (d.ap_channel ? " (채널 " + d.ap_channel + ")" : ""));
+    box.textContent = lines.join("\n");
+    box.style.whiteSpace = "pre-wrap";
+  }catch(e){
+    if(!document.getElementById("pinGate").hidden) return;
+    box.textContent = "오류: " + e.message;
+  }
+}
+
+async function scanWifi(){
+  const list = document.getElementById("wifiList");
+  list.textContent = "검색 중... (10초쯤 걸립니다)";
+  try{
+    const r = await apiFetch("/api/manage/wifi/scan");
+    const d = await readJson(r);
+    if(!r.ok) throw new Error(d.error || "검색하지 못했습니다.");
+    list.innerHTML = "";
+    if(!d.networks || !d.networks.length){
+      list.textContent = "2.4GHz Wi-Fi 를 찾지 못했습니다. 공유기 근처에서 다시 검색하거나 이름을 직접 입력하세요.";
+      return;
+    }
+    d.networks.forEach(n => {
+      const item = document.createElement("div");
+      item.className = "wifi-item";
+      const name = document.createElement("span");
+      name.textContent = (n.secured ? "🔒 " : "") + n.ssid;
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = "채널 " + n.channel + " · 신호 " + n.signal + "%";
+      item.appendChild(name);
+      item.appendChild(meta);
+      item.onclick = () => {
+        [...list.children].forEach(c => c.classList.remove("on"));
+        item.classList.add("on");
+        document.getElementById("wifiSsid").value = n.ssid;
+        document.getElementById("wifiChannel").value = String(n.channel);
+        document.getElementById("wifiPass").focus();
+      };
+      list.appendChild(item);
+    });
+  }catch(e){
+    if(!document.getElementById("pinGate").hidden) return;
+    list.textContent = "오류: " + e.message;
+  }
+}
+
+async function saveWifi(){
+  const ssid = document.getElementById("wifiSsid").value;
+  const pass = document.getElementById("wifiPass").value;
+  const chInput = document.getElementById("wifiChannel");
+  const msg = document.getElementById("wifiMsg");
+  // 목록에서 고른 뒤 이름을 고쳤으면 채널을 모른다
+  const picked = document.querySelector("#wifiList .wifi-item.on span");
+  let channel = chInput.value;
+  if(!picked || picked.textContent.replace(/^🔒 /, "") !== ssid) channel = "";
+  if(!ssid.trim()){ msg.textContent = "Wi-Fi 이름을 고르거나 입력하세요."; return; }
+  if(pass && (pass.length < 8 || pass.length > 64)){ msg.textContent = "Wi-Fi 비밀번호는 8~63자입니다."; return; }
+  let warn = "'" + ssid + "' 로 바꾸고 Pi 를 다시 시작할까요?\n기존 집 Wi-Fi 설정은 지워집니다.";
+  if(!channel) warn += "\n\n목록에서 고르지 않아 채널을 모릅니다. 핫스팟 채널은 그대로 두니, 새 Wi-Fi 채널이 다르면 핫스팟이 불안정할 수 있습니다.";
+  if(!pass) warn += "\n\n비밀번호 없이 저장합니다 (비밀번호 없는 Wi-Fi 일 때만).";
+  if(!confirm(warn)) return;
+  msg.textContent = "저장 중...";
+  try{
+    const r = await apiFetch("/api/manage/wifi", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ssid: ssid, password: pass, channel: channel ? parseInt(channel, 10) : null})
+    });
+    const d = await readJson(r);
+    if(!r.ok){ msg.textContent = d.error || "저장하지 못했습니다."; return; }
+    msg.style.color = "#9cc4ff";
+    msg.textContent = "저장했습니다. Pi 가 다시 시작합니다 (약 2분).\n" +
+      (d.ap_channel_changed ? "핫스팟 채널: " + d.channel + "\n" : "") +
+      "다시 켜지면 휴대폰을 핫스팟에 다시 연결하고, 이 화면의 '집 Wi-Fi' 에서 연결됐는지 확인하세요.";
+  }catch(e){
+    if(!document.getElementById("pinGate").hidden) return;
+    msg.textContent = "오류: " + e.message;
   }
 }
 
@@ -4042,6 +4375,26 @@ class MediaHandler(SimpleHTTPRequestHandler):
             self.handle_pin_change()
             return
 
+        if parsed.path == "/api/manage/wifi":
+            try:
+                data = self.read_small_json()
+                ch = data.get("channel")
+                if ch in ("", None):
+                    ch = None
+                elif isinstance(ch, str) and ch.isdigit():
+                    ch = int(ch)
+                result = apply_home_wifi(data.get("ssid", ""), data.get("password", ""), ch)
+            except ValueError as e:
+                self.send_json(400, {"error": str(e)})
+                return
+            except Exception as e:
+                self.send_json(500, {"error": "Wi-Fi 를 저장하지 못했습니다: " + str(e)})
+                return
+            result["reboot"] = True
+            self.send_json(200, result)
+            reboot_soon()
+            return
+
         if parsed.path == "/api/selection":
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length)
@@ -4448,6 +4801,20 @@ class MediaHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/manage/pin":
             self.send_json(200, {"is_default": pin_is_default()})
+            return
+
+        if parsed.path == "/api/manage/wifi":
+            try:
+                self.send_json(200, wifi_status())
+            except Exception as e:
+                self.send_json(500, {"error": str(e)})
+            return
+
+        if parsed.path == "/api/manage/wifi/scan":
+            try:
+                self.send_json(200, {"networks": wifi_scan()})
+            except Exception as e:
+                self.send_json(500, {"error": "Wi-Fi 를 검색하지 못했습니다: " + str(e)})
             return
 
         if parsed.path == "/dashcam":
