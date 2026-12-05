@@ -30,6 +30,70 @@ def save_sel(data):
 
 
 # ---------------------------------------------------------------------
+# 차량 진단 기록
+#  - 차에서 핫스팟에 무슨 일이 있었는지 전원이 꺼져도 남는 파일에 적는다.
+#    (TeslaUSB 는 시스템 로그를 메모리에만 두어 차에서 뽑으면 사라진다)
+#  - 네트워크 쪽은 netlog.py(ggomtplayer-netlog 서비스)가, 인터넷 확인 응답과
+#    브라우저 접속은 여기서 같은 파일에 적는다. 파일 관리 → 진단 기록 에서 본다.
+# ---------------------------------------------------------------------
+NETLOG_FILE = os.environ.get(
+    "GGOMT_NETLOG_FILE", os.path.join(os.path.dirname(STATE_FILE), "netlog.txt")
+)
+NETLOG_OLD = re.sub(r"\.txt$", "", NETLOG_FILE) + ".1.txt"
+NETLOG_MAX = 1_000_000
+_netlog_lock = threading.Lock()
+
+
+def _uptime():
+    try:
+        with open("/proc/uptime") as f:
+            return int(float(f.read().split()[0]))
+    except Exception:
+        return -1
+
+
+def netlog(src, msg):
+    msg = " ".join(str(msg).split())[:300]
+    line = "%s 부팅+%ss [%s] %s\n" % (time.strftime("%m-%d %H:%M:%S"), _uptime(), src, msg)
+    with _netlog_lock:
+        try:
+            os.makedirs(os.path.dirname(NETLOG_FILE), exist_ok=True)
+            try:
+                if os.path.getsize(NETLOG_FILE) > NETLOG_MAX:
+                    os.replace(NETLOG_FILE, NETLOG_OLD)
+            except FileNotFoundError:
+                pass
+            with open(NETLOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+
+def read_netlog(limit=300_000):
+    """최근 기록 (이전 파일 + 지금 파일의 끝부분)"""
+    data = b""
+    for p in (NETLOG_OLD, NETLOG_FILE):
+        try:
+            with open(p, "rb") as f:
+                data += f.read()
+        except FileNotFoundError:
+            pass
+    if len(data) > limit:
+        data = data[-limit:]
+        data = data[data.find(b"\n") + 1:]
+    return data.decode("utf-8", "replace")
+
+
+def clear_netlog():
+    with _netlog_lock:
+        for p in (NETLOG_OLD, NETLOG_FILE):
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+
+
+# ---------------------------------------------------------------------
 # 파일 관리 PIN
 #  - 핫스팟은 비밀번호가 없으므로, 업로드·삭제 등 파일 관리는 PIN 을 확인한
 #    접속(토큰)만 허용한다. 재생은 PIN 없이 된다.
@@ -2664,6 +2728,22 @@ input.text{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px
   </div>
   <div id="wifiMsg" class="msg"></div>
 </div>
+<div id="netlogPanel" class="panel" hidden>
+  <h3>진단 기록</h3>
+  <div class="small">
+    차에서 핫스팟에 있었던 일(차가 찾은 주소, 인터넷 확인 응답, 막힌 접속, 연결·끊김)입니다.
+    전원이 꺼져도 남습니다. 문제를 물어볼 때 이 내용을 함께 보내 주세요.<br>
+    시각은 Pi 에 시계 전지가 없어 틀릴 수 있으니 <b>부팅+초</b> 를 기준으로 보세요.
+  </div>
+  <div class="toolbar" style="margin-top:12px">
+    <button onclick="loadNetlog()">새로고침</button>
+    <button onclick="copyNetlog()">복사</button>
+    <button onclick="clearNetlog()">지우기</button>
+    <button onclick="toggleNetlogPanel(false)">닫기</button>
+  </div>
+  <div id="netlogMsg" class="msg"></div>
+  <pre id="netlogText" style="margin-top:10px;max-height:60vh;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.45"></pre>
+</div>
 <div class="panel">
   <div class="toolbar">
     <select id="root" onchange="changeRoot()">
@@ -2679,6 +2759,7 @@ input.text{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px
     <button onclick="refresh()">새로고침</button>
     <button onclick="togglePinPanel(true)">PIN 변경</button>
     <button onclick="toggleWifiPanel(true)">집 Wi-Fi</button>
+    <button onclick="toggleNetlogPanel(true)">진단 기록</button>
     <span id="selectionCount" class="small">항목을 길게 눌러 선택</span>
     <button id="moveBtn" onclick="moveSelected()" hidden>이동</button>
     <button id="renameBtn" onclick="renameSelected()" hidden>이름 변경</button>
@@ -2813,6 +2894,58 @@ async function changePin(){
   }catch(e){
     if(document.getElementById("pinGate").hidden) msg.textContent = "오류: " + e.message;
   }
+}
+
+// ---- 진단 기록 ----
+function toggleNetlogPanel(open){
+  document.getElementById("netlogPanel").hidden = !open;
+  document.getElementById("netlogMsg").textContent = "";
+  if(open) loadNetlog();
+}
+
+async function loadNetlog(){
+  const pre = document.getElementById("netlogText");
+  const msg = document.getElementById("netlogMsg");
+  msg.textContent = "불러오는 중...";
+  msg.style.color = "";
+  try{
+    const r = await apiFetch("/api/manage/netlog");
+    if(!r.ok){
+      const d = await readJson(r);
+      throw new Error(d.error || "기록을 불러오지 못했습니다.");
+    }
+    const t = await r.text();
+    pre.textContent = t || "(기록이 없습니다)";
+    pre.scrollTop = pre.scrollHeight;
+    msg.textContent = t ? (t.split("\n").length - 1) + "줄" : "";
+    msg.style.color = "#9aa0a6";
+  }catch(e){
+    msg.textContent = e.message;
+    msg.style.color = "#ff8a80";
+  }
+}
+
+async function copyNetlog(){
+  const t = document.getElementById("netlogText").textContent;
+  const msg = document.getElementById("netlogMsg");
+  try{
+    await navigator.clipboard.writeText(t);
+    msg.textContent = "복사했습니다.";
+  }catch(e){
+    // http 주소에서는 클립보드 API 가 막힐 수 있다: 글자를 선택해 둔다
+    const range = document.createRange();
+    range.selectNodeContents(document.getElementById("netlogText"));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    msg.textContent = "전체를 선택했습니다. 길게 눌러 복사하세요.";
+  }
+}
+
+async function clearNetlog(){
+  if(!confirm("진단 기록을 모두 지울까요?")) return;
+  const r = await apiFetch("/api/manage/netlog/clear", {method: "POST"});
+  if(r.ok) loadNetlog();
 }
 
 // ---- 집 Wi-Fi 바꾸기 ----
@@ -4198,7 +4331,14 @@ class MediaHandler(SimpleHTTPRequestHandler):
     #  응답 뒤 연결을 바로 닫아야 한다 (안 닫으면 차가 기다리다 핫스팟을 끊는다).
     CONNMAN_BODY = b"<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n"
 
+    def note_client(self, what):
+        """진단 기록: 누가(주소) 어떤 이름(Host)으로, 어떤 프로그램(User-Agent)으로 왔는지"""
+        netlog(what, "%s %s host=%s ua=%s" % (
+            self.client_address[0], self.command, self.headers.get("Host", "-"),
+            (self.headers.get("User-Agent") or "-")[:120]))
+
     def send_connman_online(self, head=False):
+        self.note_client("인터넷확인")
         self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -4373,6 +4513,12 @@ class MediaHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/manage/pin":
             self.handle_pin_change()
+            return
+
+        if parsed.path == "/api/manage/netlog/clear":
+            clear_netlog()
+            netlog("기록", "=== 기록을 지움 ===")
+            self.send_json(200, {"ok": True})
             return
 
         if parsed.path == "/api/manage/wifi":
@@ -4795,12 +4941,26 @@ class MediaHandler(SimpleHTTPRequestHandler):
             self.send_connman_online()
             return
 
+        if parsed.path in ("/", "/dashcam"):
+            # 차 브라우저가 실제로 Pi 까지 왔는지 진단 기록에 남긴다
+            self.note_client("화면열기")
+
         if (parsed.path.startswith("/api/manage/") or parsed.path.startswith("/api/dashcam/")) \
                 and not self.require_session():
             return
 
         if parsed.path == "/api/manage/pin":
             self.send_json(200, {"is_default": pin_is_default()})
+            return
+
+        if parsed.path == "/api/manage/netlog":
+            body = read_netlog().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if parsed.path == "/api/manage/wifi":

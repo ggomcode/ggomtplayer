@@ -366,15 +366,15 @@ fi
 # 6) 플레이어
 # ---------------------------------------------------------------------
 step "6/7 플레이어 설치"
-systemctl stop ggomtplayer.service ggomtplayer-convert.service 2>/dev/null || true
+systemctl stop ggomtplayer.service ggomtplayer-convert.service ggomtplayer-netlog.service 2>/dev/null || true
 mkdir -p "$APP_DIR/logs" "$APP_DIR/state"
-for f in media-server.py auto_convert.py; do
+for f in media-server.py auto_convert.py netlog.py; do
   [ -f "$APP_DIR/$f" ] && ! cmp -s "$SELF_DIR/app/$f" "$APP_DIR/$f" && cp -a "$APP_DIR/$f" "$BK/"
   install -m 644 "$SELF_DIR/app/$f" "$APP_DIR/$f"
 done
 [ -f "$SELF_DIR/VERSION" ] && install -m 644 "$SELF_DIR/VERSION" "$APP_DIR/VERSION"
 [ -f "$APP_DIR/state/selection.json" ] || printf '{\n  "unchecked": []\n}\n' > "$APP_DIR/state/selection.json"
-python3 -m py_compile "$APP_DIR/media-server.py" "$APP_DIR/auto_convert.py" || die "플레이어 코드 검사에 실패했습니다."
+python3 -m py_compile "$APP_DIR/media-server.py" "$APP_DIR/auto_convert.py" "$APP_DIR/netlog.py" || die "플레이어 코드 검사에 실패했습니다."
 
 cat > "$ENV_FILE" <<EOF
 # ggomtplayer 설정 (설치 프로그램이 작성)
@@ -550,7 +550,12 @@ delete table inet ggomtplayer
 table inet ggomtplayer {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
+        # 차가 8.8.8.8 같은 바깥 DNS 에 직접 물어도 Pi 의 DNS 가 답하게 (인터넷 확인 주소를 찾도록)
+        iifname "ap0" udp dport 53 redirect to :53
+        iifname "ap0" tcp dport 53 redirect to :53
         iifname "ap0" ip daddr $CAR_IP tcp dport { 80, $PORT } redirect to :$PORT
+        # 차가 바깥 주소로 ping 을 보내도 Pi 가 대신 답하게
+        iifname "ap0" icmp type echo-request dnat ip to $AP_IP
     }
     chain input {
         type filter hook input priority 0; policy accept;
@@ -566,6 +571,11 @@ table inet ggomtplayer {
     }
 }
 EOF
+  # 진단 기록용: 막힌 바깥 접속을 커널 로그에 (분당 30개까지). 커널이 log 를 못 써도
+  # 방화벽 자체는 그대로 켜지도록 따로 불러온다.
+  cat > /etc/ggomtplayer-firewall-log.nft <<'EOF'
+insert rule inet ggomtplayer forward iifname "ap0" ct state new limit rate 30/minute burst 30 packets log prefix "ggomt-fwd " level info
+EOF
   NFT=$(command -v nft)
   cat > /etc/systemd/system/ggomtplayer-firewall.service <<EOF
 [Unit]
@@ -576,23 +586,44 @@ Before=NetworkManager.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=$NFT -f /etc/ggomtplayer-firewall.nft
+ExecStartPost=-$NFT -f /etc/ggomtplayer-firewall-log.nft
 ExecStop=$NFT delete table inet ggomtplayer
 
 [Install]
 WantedBy=multi-user.target
 EOF
   nft -c -f /etc/ggomtplayer-firewall.nft || die "방화벽 규칙 검사에 실패했습니다."
-  ok "부팅 시 ap0 생성, 방화벽 등록"
+
+  # 차량 진단 기록 (파일 관리 → 진단 기록)
+  cat > /etc/systemd/system/ggomtplayer-netlog.service <<EOF
+[Unit]
+Description=ggomtplayer: hotspot diagnostic log for car tests
+Requires=mutable.mount
+After=mutable.mount NetworkManager.service
+
+[Service]
+Type=simple
+EnvironmentFile=$ENV_FILE
+ExecStart=/usr/bin/python3 $APP_DIR/netlog.py
+Nice=10
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  ok "부팅 시 ap0 생성, 방화벽·진단 기록 등록"
 else
   step "7/7 핫스팟 (설정 안 함)"
   removed=0
-  for u in ggomtplayer-ap0 ggomtplayer-firewall; do
+  for u in ggomtplayer-ap0 ggomtplayer-firewall ggomtplayer-netlog; do
     if [ -f "/etc/systemd/system/$u.service" ]; then
       systemctl disable --now "$u.service" >/dev/null 2>&1 || true
       mv "/etc/systemd/system/$u.service" "$BK/"; removed=1
     fi
   done
   [ -f /etc/ggomtplayer-firewall.nft ] && { mv /etc/ggomtplayer-firewall.nft "$BK/"; removed=1; }
+  [ -f /etc/ggomtplayer-firewall-log.nft ] && { mv /etc/ggomtplayer-firewall-log.nft "$BK/"; removed=1; }
   [ -f "$DNSMASQ_SHARED_DIR/ggomtplayer.conf" ] && { mv "$DNSMASQ_SHARED_DIR/ggomtplayer.conf" "$BK/"; removed=1; }
   [ -f "$NMDIR/ggomtplayer-ap.nmconnection" ] && { mv "$NMDIR/ggomtplayer-ap.nmconnection" "$BK/"; removed=1; }
   if [ "$removed" = 1 ]; then ok "이전 핫스팟 설정을 끄고 정리했습니다 (재부팅 후 적용)"; fi
@@ -610,7 +641,7 @@ EOF
 
 systemctl daemon-reload
 UNITS="ggomtplayer.service ggomtplayer-convert.service"
-[ "$HOTSPOT" = yes ] && UNITS="$UNITS ggomtplayer-ap0.service ggomtplayer-firewall.service"
+[ "$HOTSPOT" = yes ] && UNITS="$UNITS ggomtplayer-ap0.service ggomtplayer-firewall.service ggomtplayer-netlog.service"
 # shellcheck disable=SC2086
 systemctl enable $UNITS >/dev/null 2>&1
 systemctl restart ggomtplayer.service ggomtplayer-convert.service
