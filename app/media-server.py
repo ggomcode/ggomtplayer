@@ -1,4 +1,5 @@
 import os, json, urllib.parse, uuid, shutil, re, html
+import hashlib, hmac, secrets, threading, time
 from http.server import ThreadingHTTPServer as HTTPServer, SimpleHTTPRequestHandler
 
 # ggomtplayer - web media player for TeslaUSB (https://github.com/ggomcode/ggomtplayer)
@@ -26,6 +27,118 @@ def save_sel(data):
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+# ---------------------------------------------------------------------
+# 파일 관리 PIN
+#  - 핫스팟은 비밀번호가 없으므로, 업로드·삭제 등 파일 관리는 PIN 을 확인한
+#    접속(토큰)만 허용한다. 재생은 PIN 없이 된다.
+#  - PIN 은 PBKDF2 해시로 PIN_FILE 에 저장. 파일이 없으면 기본 PIN(123456).
+#  - PIN 을 잊으면 PIN_FILE 을 지우면 기본 PIN 으로 돌아간다.
+# ---------------------------------------------------------------------
+PIN_FILE = os.environ.get(
+    "GGOMT_PIN_FILE", os.path.join(os.path.dirname(STATE_FILE), "pin.json")
+)
+DEFAULT_PIN = "123456"
+PIN_RE = re.compile(r"^[0-9]{6}$")
+PIN_ITERATIONS = 100000
+SESSION_TTL = 12 * 3600          # PIN 확인 후 12시간 유지
+PIN_FREE_FAILS = 5               # 이 횟수까지는 바로 다시 시도 가능
+PIN_LOCK_BASE = 30               # 그 뒤로 30초, 60초, 120초 ... 잠금
+PIN_LOCK_MAX = 3600              # 최대 1시간
+
+_pin_lock = threading.Lock()
+_pin_fail = {"count": 0, "until": 0.0}
+_sessions = {}
+
+
+def _load_pin_record():
+    try:
+        with open(PIN_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        # 손상된 파일: 기본 PIN 으로 돌아가지 않도록 '아무 PIN 도 맞지 않음' 으로 처리
+        return {"broken": True}
+
+
+def pin_is_default():
+    return _load_pin_record() is None
+
+
+def _pin_matches(pin):
+    record = _load_pin_record()
+    if record is None:
+        return hmac.compare_digest(pin, DEFAULT_PIN)
+    try:
+        salt = bytes.fromhex(record["salt"])
+        iterations = int(record.get("iterations", PIN_ITERATIONS))
+        expected = record["hash"]
+    except Exception:
+        return False
+    calc = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, iterations).hex()
+    return hmac.compare_digest(calc, expected)
+
+
+def save_pin(pin):
+    salt = secrets.token_bytes(16)
+    record = {
+        "salt": salt.hex(),
+        "iterations": PIN_ITERATIONS,
+        "hash": hashlib.pbkdf2_hmac(
+            "sha256", pin.encode("utf-8"), salt, PIN_ITERATIONS
+        ).hex(),
+    }
+    os.makedirs(os.path.dirname(PIN_FILE), exist_ok=True)
+    tmp = PIN_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PIN_FILE)
+
+
+def verify_pin(pin):
+    """(맞음, 잠금 남은 초) 를 돌려준다. 틀린 횟수가 쌓이면 잠근다."""
+    with _pin_lock:
+        now = time.monotonic()
+        if _pin_fail["until"] > now:
+            return False, int(_pin_fail["until"] - now) + 1
+        ok = isinstance(pin, str) and bool(PIN_RE.match(pin)) and _pin_matches(pin)
+        if ok:
+            _pin_fail["count"] = 0
+            _pin_fail["until"] = 0.0
+            return True, 0
+        _pin_fail["count"] += 1
+        over = _pin_fail["count"] - PIN_FREE_FAILS
+        if over >= 0:
+            delay = min(PIN_LOCK_BASE * (2 ** over), PIN_LOCK_MAX)
+            _pin_fail["until"] = now + delay
+            return False, delay
+        return False, 0
+
+
+def new_session():
+    token = secrets.token_urlsafe(32)
+    with _pin_lock:
+        now = time.monotonic()
+        for t in [t for t, exp in _sessions.items() if exp <= now]:
+            del _sessions[t]
+        _sessions[token] = now + SESSION_TTL
+    return token
+
+
+def session_valid(token):
+    if not token:
+        return False
+    with _pin_lock:
+        exp = _sessions.get(token)
+        return bool(exp and exp > time.monotonic())
+
+
+def clear_sessions():
+    with _pin_lock:
+        _sessions.clear()
 
 
 def media_base(root):
@@ -2123,11 +2236,49 @@ select{min-width:130px}
 progress{width:100%;height:18px;margin-top:12px}
 .small{color:#999;font-size:13px;line-height:1.5}
 a{color:#9bb8ff}
+input.pin{background:#0d0d0f;color:#fff;border:1px solid #555;border-radius:7px;padding:11px;font-size:18px;width:180px;letter-spacing:4px}
+.warn{background:#4a3410;border:1px solid #a8741a;color:#ffd58a;border-radius:10px;padding:12px 14px;margin:14px 0;line-height:1.5}
+.msg{margin-top:10px;color:#ff9b9b;white-space:pre-wrap}
+.panel h3{margin-top:0}
 </style>
 </head>
 <body>
 <main>
 <h2>ggomtplayer 파일 관리</h2>
+<div id="pinGate" class="panel" hidden>
+  <h3>PIN 입력</h3>
+  <div class="small">
+    파일 관리(업로드·삭제·이름 변경·이동)는 PIN 을 입력해야 쓸 수 있습니다.<br>
+    처음 설치했을 때 PIN 은 <b>123456</b> 입니다.
+  </div>
+  <form class="toolbar" style="margin-top:12px" onsubmit="submitPin(event)">
+    <input id="pinInput" class="pin" type="password" inputmode="numeric" pattern="[0-9]*"
+      maxlength="6" autocomplete="off" placeholder="숫자 6자리">
+    <button class="primary" type="submit">확인</button>
+  </form>
+  <div id="pinMsg" class="msg"></div>
+  <div class="small" style="margin-top:14px"><a href="/">미디어 플레이어로 돌아가기</a></div>
+</div>
+<div id="defaultPinWarn" class="warn" hidden>
+  ⚠️ 기본 PIN(123456)을 쓰고 있습니다. 핫스팟에는 비밀번호가 없어서, 차 근처의 누구나
+  이 PIN 으로 파일을 지우거나 올릴 수 있습니다. <b>PIN 변경</b> 을 눌러 바꿔 주세요.
+</div>
+<div id="managerApp" hidden>
+<div id="pinPanel" class="panel" hidden>
+  <h3>PIN 변경</h3>
+  <div class="toolbar">
+    <input id="pinCur" class="pin" type="password" inputmode="numeric" pattern="[0-9]*"
+      maxlength="6" autocomplete="off" placeholder="지금 PIN">
+    <input id="pinNew" class="pin" type="password" inputmode="numeric" pattern="[0-9]*"
+      maxlength="6" autocomplete="off" placeholder="새 PIN">
+    <input id="pinNew2" class="pin" type="password" inputmode="numeric" pattern="[0-9]*"
+      maxlength="6" autocomplete="off" placeholder="새 PIN 확인">
+    <button class="primary" onclick="changePin()">변경</button>
+    <button onclick="togglePinPanel(false)">닫기</button>
+  </div>
+  <div class="small" style="margin-top:8px">새 PIN 은 숫자 6자리입니다. 잊으면 SSH 로 초기화해야 하니 적어 두세요.</div>
+  <div id="pinChangeMsg" class="msg"></div>
+</div>
 <div class="panel">
   <div class="toolbar">
     <select id="root" onchange="changeRoot()">
@@ -2141,6 +2292,7 @@ a{color:#9bb8ff}
       mp3 자동변환
     </label>
     <button onclick="refresh()">새로고침</button>
+    <button onclick="togglePinPanel(true)">PIN 변경</button>
     <span id="selectionCount" class="small">항목을 길게 눌러 선택</span>
     <button id="moveBtn" onclick="moveSelected()" hidden>이동</button>
     <button id="renameBtn" onclick="renameSelected()" hidden>이름 변경</button>
@@ -2164,8 +2316,135 @@ a{color:#9bb8ff}
 <div class="small">
   <a href="/">미디어 플레이어로 돌아가기</a>
 </div>
+</div>
 </main>
 <script>
+const TOKEN_KEY = "ggomt_manage_token";
+let authToken = sessionStorage.getItem(TOKEN_KEY) || "";
+
+function setToken(token){
+  authToken = token || "";
+  if(authToken) sessionStorage.setItem(TOKEN_KEY, authToken);
+  else sessionStorage.removeItem(TOKEN_KEY);
+}
+
+function showGate(message){
+  setToken("");
+  document.getElementById("managerApp").hidden = true;
+  document.getElementById("defaultPinWarn").hidden = true;
+  document.getElementById("pinGate").hidden = false;
+  document.getElementById("pinMsg").textContent = message || "";
+  const input = document.getElementById("pinInput");
+  input.value = "";
+  input.focus();
+}
+
+function showApp(isDefault){
+  document.getElementById("pinGate").hidden = true;
+  document.getElementById("managerApp").hidden = false;
+  document.getElementById("defaultPinWarn").hidden = !isDefault;
+}
+
+async function readJson(r){
+  try{ return await r.json(); }catch(e){ return {}; }
+}
+
+// 파일 관리 API 호출: PIN 토큰을 붙이고, 401 이면 PIN 입력 화면으로
+async function apiFetch(url, options){
+  const opts = Object.assign({}, options || {});
+  opts.headers = Object.assign({"X-GGOMT-Token": authToken}, opts.headers || {});
+  const r = await fetch(url, opts);
+  if(r.status === 401){
+    showGate("PIN 을 다시 입력해 주세요.");
+    throw new Error("PIN 확인이 필요합니다.");
+  }
+  return r;
+}
+
+async function submitPin(e){
+  e.preventDefault();
+  const input = document.getElementById("pinInput");
+  const msg = document.getElementById("pinMsg");
+  const pin = input.value.trim();
+  if(!/^[0-9]{6}$/.test(pin)){
+    msg.textContent = "PIN 은 숫자 6자리입니다.";
+    return;
+  }
+  msg.textContent = "확인 중...";
+  try{
+    const r = await fetch("/api/pin/login",{
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({pin:pin})
+    });
+    const d = await readJson(r);
+    if(!r.ok){
+      msg.textContent = d.error || "PIN 을 확인하지 못했습니다.";
+      input.value = "";
+      input.focus();
+      return;
+    }
+    msg.textContent = "";
+    setToken(d.token);
+    showApp(d.is_default);
+    syncAutoConvertControl();
+    refresh();
+  }catch(err){
+    msg.textContent = "네트워크 오류: " + err.message;
+  }
+}
+
+function togglePinPanel(open){
+  document.getElementById("pinPanel").hidden = !open;
+  document.getElementById("pinChangeMsg").textContent = "";
+  ["pinCur","pinNew","pinNew2"].forEach(id => document.getElementById(id).value = "");
+  if(open) document.getElementById("pinCur").focus();
+}
+
+async function changePin(){
+  const cur = document.getElementById("pinCur").value.trim();
+  const n1 = document.getElementById("pinNew").value.trim();
+  const n2 = document.getElementById("pinNew2").value.trim();
+  const msg = document.getElementById("pinChangeMsg");
+  if(!/^[0-9]{6}$/.test(cur)){ msg.textContent = "지금 PIN(숫자 6자리)을 입력하세요."; return; }
+  if(!/^[0-9]{6}$/.test(n1)){ msg.textContent = "새 PIN 은 숫자 6자리여야 합니다."; return; }
+  if(n1 !== n2){ msg.textContent = "새 PIN 과 새 PIN 확인이 서로 다릅니다."; return; }
+  if(n1 === "123456"){ msg.textContent = "기본 PIN(123456)과 다른 번호를 쓰세요."; return; }
+  msg.textContent = "변경 중...";
+  try{
+    const r = await apiFetch("/api/manage/pin",{
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({current:cur,new_pin:n1})
+    });
+    const d = await readJson(r);
+    if(!r.ok){ msg.textContent = d.error || "PIN 을 바꾸지 못했습니다."; return; }
+    setToken(d.token);
+    togglePinPanel(false);
+    showApp(false);
+    document.getElementById("status").textContent =
+      "PIN 을 바꿨습니다. 새 PIN 을 잊지 않게 적어 두세요.";
+  }catch(e){
+    if(document.getElementById("pinGate").hidden) msg.textContent = "오류: " + e.message;
+  }
+}
+
+async function startManager(){
+  if(!authToken){ showGate(""); return; }
+  try{
+    const r = await apiFetch("/api/manage/pin");
+    const d = await readJson(r);
+    showApp(d.is_default);
+    syncAutoConvertControl();
+    refresh();
+  }catch(e){
+    // 토큰이 만료되었으면 apiFetch 가 이미 PIN 입력 화면을 띄웠다
+    if(document.getElementById("pinGate").hidden){
+      showGate("서버에 연결하지 못했습니다: " + e.message);
+    }
+  }
+}
+
 let currentRoot = "MV";
 let currentDir = "";
 let selectedItems = new Set();
@@ -2235,7 +2514,7 @@ async function refresh(){
   listing.textContent = "불러오는 중...";
   try{
     const q = new URLSearchParams({root:currentRoot,dir:currentDir});
-    const r = await fetch("/api/manage/list?" + q);
+    const r = await apiFetch("/api/manage/list?" + q);
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || "목록을 불러오지 못했습니다.");
     listing.innerHTML = "";
@@ -2335,7 +2614,7 @@ function addItem(label, name, folder, action, selectable=true){
 }
 
 async function postManage(endpoint, payload){
-  const r = await fetch(endpoint,{
+  const r = await apiFetch(endpoint,{
     method:"POST",
     headers:{"Content-Type":"application/json"},
     body:JSON.stringify(payload)
@@ -2411,7 +2690,7 @@ async function newFolder(){
   if(!name) return;
   const status = document.getElementById("status");
   try{
-    const r = await fetch("/api/manage/folder",{
+    const r = await apiFetch("/api/manage/folder",{
       method:"POST",
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({root:currentRoot,dir:currentDir,name:name})
@@ -2434,6 +2713,7 @@ function uploadOne(file, autoConvert){
     xhr.open("POST","/api/manage/upload?" + q);
     xhr.setRequestHeader("X-File-Name",encodeURIComponent(file.name));
     xhr.setRequestHeader("Content-Type","application/octet-stream");
+    xhr.setRequestHeader("X-GGOMT-Token",authToken);
     xhr.upload.onprogress = e => {
       if(e.lengthComputable){
         document.getElementById("progress").value =
@@ -2443,6 +2723,11 @@ function uploadOne(file, autoConvert){
     xhr.onload = ()=>{
       let d={};
       try{d=JSON.parse(xhr.responseText);}catch(e){}
+      if(xhr.status===401){
+        showGate("PIN 을 다시 입력해 주세요.");
+        reject(new Error("PIN 확인이 필요합니다."));
+        return;
+      }
       if(xhr.status>=200 && xhr.status<300) resolve(d);
       else reject(new Error(d.error || file.name + " 업로드 실패"));
     };
@@ -2483,8 +2768,7 @@ async function uploadFiles(files){
   refresh();
 }
 
-syncAutoConvertControl();
-refresh();
+startManager();
 </script>
 </body>
 </html>"""
@@ -2766,9 +3050,83 @@ class MediaHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def read_small_json(self, limit=4096):
+        length = int(self.headers.get("Content-Length", 0))
+        if length <= 0 or length > limit:
+            raise ValueError("요청 크기가 올바르지 않습니다.")
+        return json.loads(self.rfile.read(length).decode("utf-8"))
+
+    def require_session(self):
+        """파일 관리 API 는 PIN 확인 후 받은 토큰이 있어야 한다."""
+        if session_valid(self.headers.get("X-GGOMT-Token", "")):
+            return True
+        # 업로드 본문을 읽지 않고 거절하므로 연결을 닫는다
+        self.close_connection = True
+        self.send_json(401, {"error": "PIN 을 입력해야 파일 관리를 쓸 수 있습니다.", "need_pin": True})
+        return False
+
+    def handle_pin_login(self):
+        try:
+            pin = str(self.read_small_json().get("pin", ""))
+        except Exception:
+            self.send_json(400, {"error": "요청이 올바르지 않습니다."})
+            return
+        ok, wait = verify_pin(pin)
+        if ok:
+            self.send_json(200, {"token": new_session(), "is_default": pin_is_default()})
+        elif wait:
+            self.send_json(429, {
+                "error": "PIN 을 여러 번 틀려 잠시 잠겼습니다. %d초 뒤에 다시 시도하세요." % wait,
+                "retry_after": wait,
+            })
+        else:
+            self.send_json(401, {"error": "PIN 이 맞지 않습니다."})
+
+    def handle_pin_change(self):
+        try:
+            data = self.read_small_json()
+            current = str(data.get("current", ""))
+            new_pin = str(data.get("new_pin", ""))
+        except Exception:
+            self.send_json(400, {"error": "요청이 올바르지 않습니다."})
+            return
+        if not PIN_RE.match(new_pin):
+            self.send_json(400, {"error": "새 PIN 은 숫자 6자리여야 합니다."})
+            return
+        if new_pin == DEFAULT_PIN:
+            self.send_json(400, {"error": "기본 PIN(123456)과 다른 번호를 쓰세요."})
+            return
+        ok, wait = verify_pin(current)
+        if not ok:
+            if wait:
+                msg = "PIN 을 여러 번 틀려 잠시 잠겼습니다. %d초 뒤에 다시 시도하세요." % wait
+            else:
+                msg = "지금 PIN 이 맞지 않습니다."
+            # 401 은 화면이 PIN 입력으로 돌아가므로, 현재 PIN 오류는 403 으로 알린다
+            self.send_json(403, {"error": msg})
+            return
+        try:
+            save_pin(new_pin)
+        except Exception as e:
+            self.send_json(500, {"error": "PIN 을 저장하지 못했습니다: " + str(e)})
+            return
+        clear_sessions()
+        self.send_json(200, {"ok": True, "token": new_session(), "is_default": False})
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/api/pin/login":
+            self.handle_pin_login()
+            return
+
+        if parsed.path.startswith("/api/manage/") and not self.require_session():
+            return
+
+        if parsed.path == "/api/manage/pin":
+            self.handle_pin_change()
+            return
 
         if parsed.path == "/api/selection":
             length = int(self.headers.get("Content-Length", 0))
@@ -3165,6 +3523,13 @@ class MediaHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path.startswith("/api/manage/") and not self.require_session():
+            return
+
+        if parsed.path == "/api/manage/pin":
+            self.send_json(200, {"is_default": pin_is_default()})
+            return
 
         if parsed.path == "/manage":
             body = MANAGER_HTML.encode("utf-8")
