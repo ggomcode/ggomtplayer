@@ -1,0 +1,108 @@
+#!/bin/bash -eu
+# =====================================================================
+#  ggomtplayer 간편 설치 (TeslaUSB run_once)
+#  https://github.com/ggomcode/ggomtplayer
+#
+#  TeslaUSB 이미지를 구운 SD 카드의 bootfs 에 있는 run_once 를 이 파일로
+#  바꾸면, TeslaUSB 설치가 끝난 뒤 ggomtplayer 가 자동으로 설치됩니다.
+#  (SSH 접속 필요 없음)
+#
+#  - TeslaUSB 는 첫 부팅 때 이 파일을 한 번 실행하고 ran_once 로 이름을 바꿉니다.
+#  - 이 파일은 '설치 예약' 만 합니다. 실제 설치는 TeslaUSB 설치가 끝난 뒤
+#    다음 부팅에서 기본값(--yes)으로 진행되고, 끝나면 재부팅합니다.
+#  - 결과는 bootfs 의 ggomtplayer-install.log 에 남습니다.
+#
+#  ⚠️ 이 파일을 메모장 등으로 열어 저장하지 마세요.
+#     Windows 줄바꿈으로 바뀌면 실행되지 않습니다. 받은 그대로 복사하세요.
+# =====================================================================
+
+mkdir -p /usr/local/sbin
+
+cat > /usr/local/sbin/ggomtplayer-autoinstall <<'SCRIPT'
+#!/bin/bash
+# ggomtplayer 자동 설치: run_once 가 등록, TeslaUSB 설치가 끝난 뒤 실행
+set -u
+UNIT=ggomtplayer-autoinstall.service
+URL=https://raw.githubusercontent.com/ggomcode/ggomtplayer/main
+TRIES_FILE=/mutable/ggomtplayer-autoinstall.tries
+LOG=/run/ggomtplayer-install.log
+MAX_TRIES=3
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+
+# 로그를 bootfs(PC 에서 보임)와 /mutable 에 저장
+save_log() {
+  /root/bin/remountfs_rw >/dev/null 2>&1 || true
+  sed 's/\x1b\[[0-9;]*m//g' "$LOG" > /teslausb/ggomtplayer-install.log 2>/dev/null || true
+  cp "$LOG" /mutable/ggomtplayer-install.log 2>/dev/null || true
+  sync
+}
+
+# 예약 해제 (save_log 가 루트를 쓰기 가능으로 바꾼 뒤 호출)
+finish() {
+  systemctl disable "$UNIT" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$UNIT" /usr/local/sbin/ggomtplayer-autoinstall "$TRIES_FILE"
+  sync
+}
+
+log "ggomtplayer 자동 설치 시작"
+
+# 인터넷 대기 (최대 약 5분)
+online=0
+for _ in $(seq 1 30); do
+  if curl -fsS -m 10 -o /dev/null "$URL/VERSION"; then online=1; break; fi
+  sleep 10
+done
+if [ "$online" != 1 ]; then
+  log "인터넷(GitHub)에 연결되지 않았습니다. 집 Wi-Fi 가 닿는 곳에서 Pi 를 다시 켜면 다시 시도합니다."
+  save_log
+  exit 0
+fi
+
+tries=$(( $(cat "$TRIES_FILE" 2>/dev/null || echo 0) + 1 ))
+echo "$tries" > "$TRIES_FILE"
+log "설치 시도 $tries/$MAX_TRIES"
+
+ok=0
+if curl -fsSL -o /run/ggomtplayer-install.sh "$URL/install.sh"; then
+  bash /run/ggomtplayer-install.sh --yes >> "$LOG" 2>&1 && ok=1
+else
+  log "install.sh 를 내려받지 못했습니다."
+fi
+
+if [ "$ok" = 1 ]; then
+  log "설치 성공. 재부팅하면 핫스팟이 켜집니다."
+  save_log
+  finish
+  systemctl reboot
+elif [ "$tries" -ge "$MAX_TRIES" ]; then
+  log "$MAX_TRIES 번 실패해 자동 설치를 멈춥니다. 이 로그를 확인하거나 SSH 로 설치하세요."
+  save_log
+  finish
+else
+  log "설치 실패. 다음 부팅 때 다시 시도합니다."
+  save_log
+fi
+exit 0
+SCRIPT
+chmod 755 /usr/local/sbin/ggomtplayer-autoinstall
+
+cat > /etc/systemd/system/ggomtplayer-autoinstall.service <<'UNIT'
+[Unit]
+Description=ggomtplayer: install automatically after TeslaUSB setup
+ConditionPathExists=/teslausb/TESLAUSB_SETUP_FINISHED
+Wants=network-online.target
+After=network-online.target rc-local.service backingfiles.mount mutable.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ggomtplayer-autoinstall
+TimeoutStartSec=45min
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable ggomtplayer-autoinstall.service
+echo "ggomtplayer: TeslaUSB 설치가 끝나면 자동으로 설치하도록 예약했습니다."

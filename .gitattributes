@@ -2,4 +2,5 @@
 *.py text eol=lf
 *.md text eol=lf
 VERSION text eol=lf
+easy-install/run_once text eol=lf
 *.png binary

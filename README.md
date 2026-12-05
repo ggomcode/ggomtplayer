@@ -2,7 +2,7 @@
 
 **TeslaUSB 위에서 돌아가는 차량용 웹 미디어 플레이어** · v0.1
 
-Raspberry Pi Zero 2 W 에 [TeslaUSB](https://github.com/marcone/teslausb) 를 설치했다면, 명령 한 줄로 ggomtplayer 를 추가할 수 있습니다.
+Raspberry Pi Zero 2 W 에 [TeslaUSB](https://github.com/marcone/teslausb) 를 구울 때 파일 하나를 더 넣거나(간편 설치), 설치 후 명령 한 줄로 ggomtplayer 를 추가할 수 있습니다.
 테슬라 브라우저로 Pi 안의 MP3·뮤직비디오를 재생하고, 블랙박스(TeslaCam) 기능은 그대로 씁니다.
 
 <p align="center">
@@ -25,23 +25,26 @@ Raspberry Pi Zero 2 W 에 [TeslaUSB](https://github.com/marcone/teslausb) 를 �
 
 ---
 
-## 설치 흐름 한눈에
+## 설치 방법 고르기
 
-ggomtplayer 는 **SD 카드를 컴퓨터에 꽂은 채로 설치하는 것이 아닙니다.**
-SD 카드에 TeslaUSB 를 구운 뒤 Pi 에 꽂아 켜고, Pi 가 집 Wi-Fi 에 연결되면 **컴퓨터에서 Wi-Fi 로 Pi 에 원격 접속(SSH)** 해서 명령 한 줄을 실행합니다.
+ggomtplayer 는 [TeslaUSB](https://github.com/marcone/teslausb) 를 구운 SD 카드에 덧붙여 설치합니다. 방법은 두 가지입니다.
 
-```
- [컴퓨터]                         [Raspberry Pi]                         [차]
- ① SD 카드에 TeslaUSB 굽기   →   ③ SD 꽂고 전원 연결 (집 안)
- ② 설정 파일(Wi-Fi) 만들기        ④ TeslaUSB 자동 설치 (5~10분)
-                                  ⑤ 컴퓨터에서 SSH 접속
-                                  ⑥ ggomtplayer 설치 명령 한 줄   →   ⑧ USB 포트에 연결
-                                  ⑦ 재부팅                              핫스팟 접속 → 재생
-```
+| | 간편 설치 (베타) | 일반 설치 |
+|---|---|---|
+| 하는 일 | SD 카드를 준비할 때 **파일 하나를 더 복사**하고 기다리기 | Pi 에 **원격 접속(SSH)** 해서 명령 한 줄 실행 |
+| 터미널(명령어) | 필요 없음 | 필요함 |
+| 걸리는 시간 | 30~40분 (대부분 기다리기) | 30분 안팎 |
+| 상태 | 새 방법이라 아직 실제 기기 시험 전입니다. 안 되면 일반 설치로 이어서 하면 됩니다 | 기존 방법 |
+
+**방법은 SD 카드를 준비할 때 정해집니다.** Pi 를 켠 뒤에는 고르는 화면이 없습니다.
+
+- ③ 에서 `bootfs` 의 **`run_once` 파일을 ggomtplayer 것으로 바꾸면 → 간편 설치.** TeslaUSB 설치가 끝나면 ggomtplayer 가 아무것도 묻지 않고 기본값(핫스팟 이름 `ggomtplayer`)으로 자동 설치됩니다.
+- **`run_once` 를 그대로 두면 → 일반 설치.** TeslaUSB 만 설치되고, ⑤·⑥ 에서 직접 SSH 로 접속해 설치합니다. 이때 핫스팟 이름 등을 고를 수 있습니다.
+
+①·② 는 두 방법이 같습니다. 간편 설치를 했더라도 나중에 ⑤·⑥ 처럼 설치 명령을 다시 실행해 핫스팟 이름을 바꿀 수 있고 (`--ssid "새이름"`), 간편 설치가 실패했을 때도 ⑤·⑥ 으로 이어서 하면 됩니다.
 
 - 설치는 **집 안에서**, Pi 가 **집 Wi-Fi(인터넷)** 에 닿는 곳에서 합니다. 차에 꽂을 필요는 없습니다.
 - 설치하는 동안 Pi 전원은 휴대폰 충전기나 컴퓨터 USB 포트 어느 쪽이든 됩니다.
-- 컴퓨터와 Pi 는 **같은 집 Wi-Fi** 에 있어야 합니다.
 
 ## 준비물
 
@@ -50,18 +53,23 @@ SD 카드에 TeslaUSB 를 구운 뒤 Pi 에 꽂아 켜고, Pi 가 집 Wi-Fi 에 
 | Raspberry Pi Zero 2 W | 시험한 보드입니다 |
 | microSD 카드 + 카드 리더 | **64GB 이상** (TeslaUSB 는 OS 외에 32GB 이상의 빈 공간이 없으면 설치를 멈춥니다. 32GB 카드는 안 됩니다) |
 | 데이터 전송 USB 케이블 | 차와 연결할 때 사용 (충전 전용 케이블은 안 됨) |
-| 컴퓨터 | Windows / macOS / Linux. SD 카드 굽기와 SSH 접속에 사용 |
+| 컴퓨터 | Windows / macOS / Linux. SD 카드 굽기에 사용 |
+| 휴대폰 | 설치가 끝났는지 확인할 때 사용 |
 | 집 Wi-Fi (2.4GHz) | 설치할 때 인터넷이 필요합니다 (TeslaUSB·FFmpeg 다운로드). Pi Zero 2 W 는 **5GHz 를 지원하지 않습니다** |
 
 ---
 
-## 설치 (처음부터)
+## 설치
 
 ### ① 컴퓨터: SD 카드에 TeslaUSB 굽기
 
-1. [TeslaUSB 릴리스 페이지](https://github.com/marcone/teslausb/releases)에서 최신 이미지를 내려받습니다.
-2. [Raspberry Pi Imager](https://www.raspberrypi.com/software/) 를 열고 **운영체제 → 맨 아래 "Use custom"** 으로 그 이미지를 선택해 SD 카드에 굽습니다.
-3. 굽기 전에 **"OS 커스터마이징 설정을 적용할까요?"** 라고 물으면 **아니요(No)** 를 누르세요. 여기서 사용자·Wi-Fi 를 설정하면 TeslaUSB 자동 설치와 충돌할 수 있습니다. Wi-Fi 는 ② 에서 설정합니다.
+1. [TeslaUSB 릴리스 페이지](https://github.com/marcone/teslausb/releases/latest) 아래쪽 **Assets** 에서 이름이 `teslausb` 로 시작하는 **이미지 파일**(수백 MB, `.zip` 또는 `.xz`)을 내려받습니다. `Source code` 는 받지 마세요. 압축은 풀지 않아도 됩니다.
+2. [Raspberry Pi Imager](https://www.raspberrypi.com/software/) 를 설치해 열고 순서대로 고릅니다.
+   - **장치**: Raspberry Pi Zero 2 W
+   - **운영체제**: 목록 맨 아래 **Use custom** → 1 에서 받은 파일
+   - **저장소**: SD 카드
+3. **"OS 커스터마이징 설정을 적용할까요?"** 라고 물으면 **아니요(No)** 를 누르세요. 여기서 사용자·Wi-Fi 를 설정하면 TeslaUSB 자동 설치와 충돌할 수 있습니다. Wi-Fi 는 ② 에서 설정합니다.
+4. 굽기가 끝날 때까지 기다립니다.
 
 ### ② 컴퓨터: 설정 파일 고치기
 
@@ -78,28 +86,51 @@ export CAM_SIZE=20G
 export ARCHIVE_SYSTEM=none
 ```
 
-- `SSID`, `WIFIPASS` 에는 **집 Wi-Fi** 를 넣습니다. 따옴표(`'`)로 감싸세요.
+- `SSID`, `WIFIPASS` 에는 **집 Wi-Fi** 이름과 비밀번호를 넣습니다. 앞뒤 따옴표(`'`)는 그대로 두세요.
 - 공유기가 2.4GHz 와 5GHz 이름을 따로 쓰면 (예: `우리집`, `우리집_5G`) **2.4GHz 쪽 이름**을 넣으세요. 5GHz 이름을 넣으면 Wi-Fi 연결에 실패해 설치가 진행되지 않습니다.
+- `CAM_SIZE` 는 블랙박스 영상에 쓸 크기입니다. 나머지 공간에 음악·동영상을 넣습니다.
+
+  | SD 카드 | `CAM_SIZE` | 음악·동영상에 쓸 수 있는 양 (대략) |
+  |---|---|---|
+  | 64GB | `20G` | 약 25GB |
+  | 128GB | `40G` | 약 60GB |
+  | 256GB 이상 | `60G` | 약 150GB 이상 |
+
 - 비밀번호에 작은따옴표(`'`)가 들어 있으면 `export WIFIPASS=$'pass\'word'` 처럼 `$'…'` 로 감싸고 `'` 앞에 `\` 를 붙입니다.
-- ❌ **`AP_SSID`, `AP_PASS` 는 넣지 마세요.** TeslaUSB 내장 핫스팟은 비밀번호를 쓰는데, Pi Zero 2 W 에서는 통신이 되지 않는 경우가 많습니다. 핫스팟은 ggomtplayer 가 대신 만듭니다.
+- ❌ **`AP_SSID`, `AP_PASS`, `MUSIC_SIZE` 는 넣지 마세요.** 핫스팟은 ggomtplayer 가 만들고 (TeslaUSB 내장 핫스팟은 Pi Zero 2 W 에서 통신이 안 되는 경우가 많습니다), 음악은 ggomtplayer 로 듣습니다.
 - 새 파일을 만들지 말고 있는 파일을 고치세요. 새로 만들면 Windows 에서 `.conf.txt` 로 저장되기 쉽습니다.
-- 저장한 뒤 **꺼내기(안전하게 제거)** 를 하고 SD 카드를 뺍니다.
-- 파티션은 따로 나눌 필요가 없습니다. ggomtplayer 는 TeslaUSB 가 만든 `/backingfiles` 안에 폴더를 만들어 씁니다. 다만 `CAM_SIZE`(블랙박스)와 `MUSIC_SIZE`(USB 음악)가 클수록 동영상 넣을 공간이 줄어듭니다. 설치 프로그램이 남는 공간을 알려 줍니다.
 
-### ③ Pi: SD 카드 꽂고 전원 연결
+### ③ 간편 설치만: `run_once` 파일 바꾸기 (베타)
 
-SD 카드를 Pi 에 꽂고 전원을 연결합니다. 집 Wi-Fi 가 닿는 곳이면 됩니다.
+> 일반 설치(SSH)로 할 거라면 이 단계를 건너뛰세요.
 
-### ④ Pi: TeslaUSB 자동 설치 기다리기 (10~20분)
+1. [easy-install/run_once](https://github.com/ggomcode/ggomtplayer/blob/main/easy-install/run_once) 페이지를 열고, 오른쪽 위 **다운로드 버튼(Download raw file, ↓ 모양)** 을 누릅니다.
+2. 받은 파일 이름이 정확히 **`run_once`** (확장자 없음)인지 확인합니다. `run_once.txt` 로 받아졌다면 이름에서 `.txt` 를 지웁니다.
+3. 그 파일을 `bootfs` 에 복사합니다. 같은 이름의 파일이 이미 있으니 **덮어쓰기(바꾸기)** 를 고릅니다.
 
-Pi 가 스스로 집 Wi-Fi 에 접속해 TeslaUSB 를 내려받아 설치하고 몇 번 재부팅합니다. 인터넷 속도에 따라 더 걸릴 수 있으니 전원을 뽑지 말고 기다리세요.
-초록 LED 가 단계별로 2·3·4·5번씩 깜빡이다가, 마지막 재부팅 후 **1초 간격으로 일정하게 깜빡이면** 끝난 것입니다.
+- ⚠️ `run_once` 는 **메모장으로 열어 저장하지 마세요.** 줄바꿈 형식이 바뀌어 실행되지 않습니다.
+- TeslaUSB 설치가 끝나면 이 파일이 ggomtplayer 를 **기본값**으로 설치합니다. 핫스팟 이름은 `ggomtplayer` 이고, 비밀번호는 없습니다. 이름은 나중에 바꿀 수 있습니다.
 
-- LED 가 **빠르게 계속 번쩍이면** 설치 중 오류입니다. 전원을 뽑고 SD 카드를 컴퓨터에 꽂아 `bootfs` 의 **`teslausb-headless-setup.log`** 마지막 부분을 확인하세요 (대부분 Wi-Fi 이름·비밀번호 오류).
+모든 파일을 저장했으면 **꺼내기(안전하게 제거)** 를 하고 SD 카드를 뺍니다.
 
-### ⑤ 컴퓨터: Pi 에 원격 접속 (SSH)
+### ④ Pi: SD 카드 꽂고 전원 연결, 기다리기
 
-컴퓨터에서 터미널을 엽니다 (Windows: 시작 → **PowerShell**, macOS: **터미널**).
+SD 카드를 Pi 에 꽂고 전원을 연결합니다. Pi 가 스스로 집 Wi-Fi 에 접속해 설치를 진행하고 몇 번 재부팅합니다. **전원을 뽑지 말고 기다리세요.**
+
+| | 끝난 것을 확인하는 방법 |
+|---|---|
+| **간편 설치** | 30~40분 뒤 휴대폰 Wi-Fi 목록에 **`ggomtplayer`** 가 보이면 끝입니다 → **⑦ 로** |
+| **일반 설치** | 15~20분 뒤 컴퓨터 브라우저에서 **`http://teslausb.local`** 을 열어 TeslaUSB 화면이 나오면 TeslaUSB 설치가 끝난 것입니다 (안 열리면 ⑤ 의 IP 찾기 참고) → **⑤ 로** |
+
+- 인터넷 속도에 따라 더 걸릴 수 있습니다. 1시간이 지나도 안 되면 아래를 확인하세요.
+- 초록 LED 가 **빠르게 계속 번쩍이면** TeslaUSB 설치 중 오류입니다.
+- 확인할 때는 전원을 뽑고 SD 카드를 컴퓨터에 꽂아 `bootfs` 의 로그 파일 마지막 부분을 봅니다.
+  - **`teslausb-headless-setup.log`**: TeslaUSB 설치 기록 (대부분 Wi-Fi 이름·비밀번호 오류)
+  - **`ggomtplayer-install.log`**: 간편 설치 기록. 3번 실패하면 자동 설치를 멈추니, 그때는 ⑤·⑥ 일반 설치로 이어서 하세요.
+
+### ⑤ 일반 설치만: 컴퓨터에서 Pi 에 원격 접속 (SSH)
+
+컴퓨터에서 터미널을 엽니다 (Windows: 시작 → **PowerShell**, macOS: **터미널**). 아래 명령을 복사해 붙여 넣고 Enter 를 누릅니다. PowerShell 에서는 **마우스 오른쪽 클릭**이 붙여넣기입니다.
 
 ```bash
 ssh pi@teslausb.local
@@ -108,14 +139,15 @@ ssh pi@teslausb.local
 - 처음 접속할 때 `Are you sure you want to continue connecting` 이 나오면 `yes` 입력
 - 기본 아이디 / 비밀번호: **`pi`** / **`raspberry`** (TeslaUSB 이미지 기본값. 비밀번호는 입력해도 화면에 표시되지 않습니다)
 - 접속되면 화면 앞부분이 `pi@teslausb:~ $` 로 바뀝니다. 이제부터 입력하는 명령은 Pi 에서 실행됩니다.
-- 기본 비밀번호는 바꾸는 것을 권장합니다. TeslaUSB 는 시스템을 읽기 전용으로 잠가 두므로 먼저 쓰기 가능으로 풀어야 합니다:
+- `teslausb.local` 로 접속이 안 되면 Pi 의 IP 주소로 접속합니다 (`ssh pi@192.168.x.x`). IP 는 공유기 관리 화면·공유기 앱, 또는 휴대폰의 네트워크 검색 앱(예: Fing)에서 `teslausb` 기기를 찾으면 나옵니다. 컴퓨터가 5GHz, Pi 가 2.4GHz 에 붙어 있으면 공유기에 따라 `teslausb.local` 이름을 찾지 못합니다.
+- SD 카드를 다시 구운 뒤 `REMOTE HOST IDENTIFICATION HAS CHANGED` 오류가 나오면 컴퓨터에서 `ssh-keygen -R teslausb.local` 을 실행하고 다시 접속하세요.
+- 기본 비밀번호는 바꾸는 것을 권장합니다 (간편 설치를 했어도 같습니다). TeslaUSB 는 시스템을 읽기 전용으로 잠가 두므로 먼저 쓰기 가능으로 풀어야 합니다:
   ```bash
   sudo /root/bin/remountfs_rw
   passwd
   ```
-- `teslausb.local` 로 접속이 안 되면, 공유기 관리 화면에서 Pi 의 IP 주소를 찾아 `ssh pi@192.168.x.x` 로 접속하세요. 컴퓨터가 5GHz, Pi 가 2.4GHz 에 붙어 있으면 공유기에 따라 `teslausb.local` 이름을 찾지 못합니다 (IP 로는 접속됩니다).
 
-### ⑥ Pi: ggomtplayer 설치 (명령 한 줄)
+### ⑥ 일반 설치만: ggomtplayer 설치 (명령 한 줄)
 
 `pi@teslausb:~ $` 화면에서 그대로 붙여 넣습니다.
 
@@ -123,7 +155,7 @@ ssh pi@teslausb.local
 curl -fsSL https://raw.githubusercontent.com/ggomcode/ggomtplayer/main/install.sh | sudo bash
 ```
 
-설치 프로그램이 순서대로 묻습니다. 대부분 **Enter** 만 누르면 기본값으로 진행됩니다.
+설치 프로그램이 몇 가지를 묻습니다. **잘 모르겠으면 전부 Enter** 를 누르고, 마지막 확인에서만 **`yes`** 를 입력하세요.
 
 1. 핫스팟을 설정할지 (기본: 예)
 2. 핫스팟 이름(SSID) (기본: `ggomtplayer`)
@@ -131,24 +163,29 @@ curl -fsSL https://raw.githubusercontent.com/ggomcode/ggomtplayer/main/install.s
 4. 핫스팟 채널 (기본: 지금 집 Wi-Fi 채널)
 5. 요약을 확인하고 **`yes`** 입력
 
-설치가 끝나면 **집에서 접속**·**차에서 접속** 주소가 표시됩니다. 차에서 접속 주소는 ⑧ 에서 쓰니 적어 두세요.
-
-### ⑦ Pi: 재부팅
+설치가 끝나면 **집에서 접속**·**차에서 접속** 주소가 표시됩니다. 적어 둔 뒤 재부팅합니다.
 
 ```bash
 sudo reboot
 ```
 
-1~2분 뒤 휴대폰으로 확인합니다.
+### ⑦ 휴대폰으로 확인
 
-1. Wi-Fi 목록에서 핫스팟(예: `ggomtplayer`)에 연결합니다. "인터넷 없음" 경고가 나오면 **연결 유지** 를 고르세요.
-2. 휴대폰 브라우저에서 **차에서 접속** 주소(예: `http://192.168.0.1:8080`)를 열어 플레이어가 보이면 성공입니다.
+재부팅 1~2분 뒤 휴대폰으로 확인합니다.
+
+1. 휴대폰의 **모바일 데이터를 잠시 끕니다.** 켜 두면 휴대폰이 인터넷 없는 Wi-Fi 대신 모바일 데이터로 접속을 시도해 페이지가 열리지 않을 수 있습니다.
+2. Wi-Fi 목록에서 핫스팟(기본 `ggomtplayer`)에 연결합니다. "인터넷 없음" 경고가 나오면 **연결 유지** 를 고르세요.
+3. 브라우저에서 **`http://192.168.0.1:8080`** 을 엽니다. 안 열리면 **`http://192.168.50.1:8080`** 을 엽니다 (집 공유기가 `192.168.0.x` 를 쓰면 이 주소가 됩니다). 플레이어가 보이면 성공입니다.
 
 ### ⑧ 차: 연결하고 재생
 
 1. Pi 의 **USB 데이터 포트**(PWR 가 아닌 쪽)를 데이터 케이블로 차량 USB 포트에 연결합니다.
-2. 테슬라 화면 → Wi-Fi → 설치할 때 정한 핫스팟(예: `ggomtplayer`)에 연결합니다.
-3. 테슬라 브라우저에서 설치가 끝날 때 표시된 **차에서 접속** 주소를 엽니다 (예: `http://192.168.0.1:8080`, ipTIME 등 `192.168.0.x` 공유기를 쓰는 집이면 `http://192.168.50.1:8080`).
+2. 테슬라 화면 → Wi-Fi → 핫스팟(기본 `ggomtplayer`)에 연결합니다.
+3. 테슬라 브라우저에서 ⑦ 에서 열린 주소를 엽니다. **즐겨찾기**에 추가해 두면 다음부터 편합니다.
+
+### ⑨ 음악·동영상 넣기
+
+플레이어 화면의 **파일 관리** 에서 올립니다. 자세한 내용은 아래 [미디어 넣기](#미디어-넣기)를 보세요.
 
 ---
 
@@ -222,6 +259,7 @@ Raspberry Pi Zero 2 W 중 일부 보드의 Wi-Fi 칩(BCM43430/2, 펌웨어 9.88.
 | `ssh pi@teslausb.local` 접속 안 됨 | TeslaUSB 설치가 끝났는지(LED), 컴퓨터와 Pi 가 같은 Wi-Fi 인지. 공유기에서 Pi IP 를 찾아 IP 로 접속 |
 | 설치 중 "TeslaUSB 가 설치된 Pi 가 아닙니다" | TeslaUSB 이미지가 아닌 일반 Raspberry Pi OS 에서 실행한 경우. ① 단계부터 진행 |
 | 설치 중 "AP_SSID 가 설정되어 있습니다" | 설정 파일은 설치 후 Pi 안으로 옮겨집니다. `sudo /root/bin/remountfs_rw` 후 `sudo nano /root/teslausb_setup_variables.conf` 에서 `AP_SSID`·`AP_PASS` 줄 앞에 `#` 을 붙이고 저장한 뒤 설치를 다시 실행 |
+| 간편 설치 후 30~40분이 지나도 `ggomtplayer` 핫스팟이 안 보임 | 전원을 뽑고 SD 카드를 컴퓨터에 꽂아 `bootfs` 의 `ggomtplayer-install.log` 확인. 이 파일이 없으면 TeslaUSB 설치가 아직 안 끝났거나(`teslausb-headless-setup.log` 확인), `run_once` 가 실행되지 않은 것입니다(`bootfs` 에 `ran_once` 가 있는지, 메모장으로 저장하지 않았는지). 그래도 안 되면 ⑤·⑥ 일반 설치로 진행 |
 | TeslaUSB 설치가 끝나지 않음 (LED 가 빠르게 번쩍임) | SD 카드를 컴퓨터에 꽂아 `bootfs` 의 `teslausb-headless-setup.log` 확인. Wi-Fi 이름(2.4GHz)·비밀번호, SD 카드 용량(64GB 이상) 확인 |
 | 핫스팟이 안 보임 | 재부팅했는지. `ip -br addr` 에 `ap0` 가 있는지 |
 | 핫스팟에 붙는데 IP 를 못 받음 | `ls -ld /var/lib/NetworkManager` 가 `/mutable/...` 링크인지. 아니면 설치를 다시 실행 |
