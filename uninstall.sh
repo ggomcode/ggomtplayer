@@ -42,7 +42,9 @@ for u in ggomtplayer ggomtplayer-convert ggomtplayer-ap0 ggomtplayer-firewall; d
   rm -f "/etc/systemd/system/$u.service"
 done
 nft delete table inet ggomtplayer 2>/dev/null || true
-rm -f /etc/ggomtplayer-firewall.nft "$NMDIR/ggomtplayer-ap.nmconnection"
+rm -f /etc/ggomtplayer-firewall.nft "$NMDIR/ggomtplayer-ap.nmconnection" \
+      /etc/NetworkManager/dnsmasq-shared.d/ggomtplayer.conf
+ip addr del 203.0.113.80/32 dev lo 2>/dev/null || true
 systemctl daemon-reload
 
 # 프로그램 파일 (체크 상태는 남김, --purge 면 전부)

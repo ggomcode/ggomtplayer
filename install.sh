@@ -4,7 +4,7 @@
 #  https://github.com/ggomcode/ggomtplayer
 #
 #  TeslaUSB 를 설치한 Raspberry Pi 에 ggomtplayer 를 한 번에 설치합니다.
-#    1) 웹 미디어 플레이어 (http://<핫스팟 주소>:8080)
+#    1) 웹 미디어 플레이어 (차에서 http://203.0.113.80, 휴대폰 http://<핫스팟 주소>:8080)
 #    2) MV -> MP3 자동 변환기 + FFmpeg (자동 다운로드)
 #    3) 차량용 핫스팟 (집 Wi-Fi 와 동시 운영, 비밀번호 없음) + 방화벽
 #
@@ -33,7 +33,11 @@ LIB_DIR=$DATA_DIR/library
 FFMPEG_BIN=$DATA_DIR/tools/ffmpeg
 ENV_FILE=$APP_DIR/ggomtplayer.env
 PORT=8080
+# 테슬라용 주소: 차는 사설 주소(192.168.x.x 등)로는 인터넷 확인을 하지 않고, 브라우저도 사설
+# 주소를 막을 수 있어서 문서용 예약 대역(TEST-NET-3, 인터넷에서 쓰이지 않음)의 주소를 쓴다.
+CAR_IP=203.0.113.80
 NMDIR=/etc/NetworkManager/system-connections
+DNSMASQ_SHARED_DIR=/etc/NetworkManager/dnsmasq-shared.d
 AP_PROFILE_ID="ggomtplayer AP"
 
 c_b=$'\e[1m'; c_g=$'\e[32m'; c_y=$'\e[33m'; c_r=$'\e[31m'; c_0=$'\e[0m'
@@ -208,7 +212,7 @@ if [ "$HOTSPOT" = yes ]; then
   │   Pi Zero 2 W 의 Wi-Fi 칩은 집 Wi-Fi 와 핫스팟을 동시에 쓸 때            │
   │   암호화(WPA) 통신이 깨지는 경우가 있어, 비밀번호를 걸면                  │
   │   접속은 되는데 플레이어가 열리지 않습니다.                              │
-  │ • 대신 방화벽이 핫스팟 쪽에서 플레이어(8080)·DHCP·DNS 만 허용하고,        │
+  │ • 대신 방화벽이 핫스팟 쪽에서 플레이어·DHCP·DNS 만 허용하고,              │
   │   SSH·TeslaUSB 웹(블랙박스)·집 네트워크로의 통과는 막습니다.              │
   │   근처의 누구나 핫스팟에 접속해 플레이어를 볼 수는 있습니다.               │
   │ • 핫스팟은 집 Wi-Fi 와 같은 채널을 씁니다.                               │
@@ -252,7 +256,7 @@ elif [ -n "$FFMPEG_FILE" ]; then say "  FFmpeg        : $FFMPEG_FILE 사용"
 else say "  FFmpeg        : 인터넷에서 내려받아 설치 ($FFMPEG_BIN)"; fi
 if [ "$HOTSPOT" = yes ]; then
   say "  핫스팟        : $AP_SSID  (비밀번호 없음)"
-  say "  핫스팟 주소   : $AP_IP   →  플레이어: http://$AP_IP:$PORT"
+  say "  핫스팟 주소   : $AP_IP   →  플레이어: 차 http://$CAR_IP , 휴대폰 http://$AP_IP:$PORT"
   say "  핫스팟 채널   : $AP_CHANNEL"
   [ -n "$NEED_PKGS" ] && say "  추가 패키지   : $NEED_PKGS  (apt 로 설치)"
 else
@@ -504,7 +508,7 @@ save(ap, os.path.join(nmdir, "ggomtplayer-ap.nmconnection"))
 print("  ✔ 핫스팟 프로필:", ssid)
 PYEOF
 
-  cat > /etc/systemd/system/ggomtplayer-ap0.service <<'EOF'
+  cat > /etc/systemd/system/ggomtplayer-ap0.service <<EOF
 [Unit]
 Description=ggomtplayer: create ap0 virtual AP interface
 Requires=sys-subsystem-net-devices-wlan0.device
@@ -516,15 +520,38 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh -c 'iw dev ap0 info >/dev/null 2>&1 || iw dev wlan0 interface add ap0 type __ap'
 ExecStartPost=-/bin/sh -c 'iw dev wlan0 set power_save off'
+# 테슬라용 주소를 Pi 자신의 주소로 (차가 이 주소로 인터넷 확인·ping 을 보낸다)
+ExecStartPost=-/bin/sh -c 'ip addr replace $CAR_IP/32 dev lo'
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
+  # 테슬라 인터넷 확인 응답
+  # 차는 Wi-Fi 에 붙으면 30초마다 http://connman.vn.tesla.services/online/status.html 을 요청해
+  # 인터넷이 있는지 확인하고, 실패하면 핫스팟을 버리고 LTE 로 돌아간다. 그래서 핫스팟 DNS 가
+  # 이 이름을 CAR_IP 로 답하고, 방화벽이 CAR_IP 의 80·$PORT 번 요청을 플레이어로 돌리면,
+  # 플레이어가 "online" 으로 응답한다. 차 브라우저도 http://CAR_IP 로 플레이어를 연다.
+  # (휴대폰용 확인 주소는 흉내 내지 않는다: 휴대폰이 인터넷이 있다고 믿으면 연결된 동안
+  #  다른 앱의 인터넷이 끊긴다.)
+  mkdir -p "$DNSMASQ_SHARED_DIR"
+  cat > "$DNSMASQ_SHARED_DIR/ggomtplayer.conf" <<EOF
+# ggomtplayer: 테슬라 인터넷 확인 주소를 Pi 로 (미국·한국 등 / 중국 본토 판매 차량)
+address=/connman.vn.tesla.services/$CAR_IP
+address=/connman.vn.cloud.tesla.cn/$CAR_IP
+# 차가 어떤 주소를 찾는지 기록 (sudo journalctl -u NetworkManager | grep query)
+log-queries
+EOF
+  ok "테슬라 인터넷 확인 응답 설정 (차에서 열 주소: http://$CAR_IP)"
+
   cat > /etc/ggomtplayer-firewall.nft <<EOF
 table inet ggomtplayer
 delete table inet ggomtplayer
 table inet ggomtplayer {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "ap0" ip daddr $CAR_IP tcp dport { 80, $PORT } redirect to :$PORT
+    }
     chain input {
         type filter hook input priority 0; policy accept;
         iifname "ap0" ct state established,related accept
@@ -566,6 +593,7 @@ else
     fi
   done
   [ -f /etc/ggomtplayer-firewall.nft ] && { mv /etc/ggomtplayer-firewall.nft "$BK/"; removed=1; }
+  [ -f "$DNSMASQ_SHARED_DIR/ggomtplayer.conf" ] && { mv "$DNSMASQ_SHARED_DIR/ggomtplayer.conf" "$BK/"; removed=1; }
   [ -f "$NMDIR/ggomtplayer-ap.nmconnection" ] && { mv "$NMDIR/ggomtplayer-ap.nmconnection" "$BK/"; removed=1; }
   if [ "$removed" = 1 ]; then ok "이전 핫스팟 설정을 끄고 정리했습니다 (재부팅 후 적용)"; fi
 fi
@@ -605,7 +633,8 @@ say "${c_g}${c_b}  ggomtplayer 설치 완료${c_0}"
 say "${c_b}=================================================${c_0}"
 if [ -n "${HOME_NET:-}" ]; then say "  집에서 접속    : http://${HOME_NET%/*}:$PORT"; fi
 if [ "$HOTSPOT" = yes ]; then
-  say "  차에서 접속    : Wi-Fi '$AP_SSID' 연결 → http://$AP_IP:$PORT"
+  say "  차에서 접속    : Wi-Fi '$AP_SSID' 연결 → http://$CAR_IP"
+  say "  휴대폰 접속    : Wi-Fi '$AP_SSID' 연결 → http://$AP_IP:$PORT"
   say
   say "  ${c_y}핫스팟은 재부팅 후 켜집니다. 지금 재부팅하세요:  sudo reboot${c_0}"
 else

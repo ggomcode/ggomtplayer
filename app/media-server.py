@@ -3858,6 +3858,31 @@ class MediaHandler(SimpleHTTPRequestHandler):
         except Exception:
             return os.path.join(LIBRARY_DIR, "__not_found__")
 
+    # 테슬라 인터넷 확인(ConnMan 방식) 응답
+    #  차는 Wi-Fi 에 붙으면 30초마다 http://connman.vn.tesla.services/online/status.html 을
+    #  요청하고, 200 + "X-ConnMan-Status: online" 이 아니면 핫스팟을 버리고 LTE 로 돌아간다.
+    #  설치 스크립트가 핫스팟 DNS·방화벽으로 이 요청을 여기로 보낸다.
+    #  응답 뒤 연결을 바로 닫아야 한다 (안 닫으면 차가 기다리다 핫스팟을 끊는다).
+    CONNMAN_BODY = b"<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n"
+
+    def send_connman_online(self, head=False):
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("X-ConnMan-Status", "online")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(self.CONNMAN_BODY)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not head:
+            self.wfile.write(self.CONNMAN_BODY)
+
+    def do_HEAD(self):
+        if urllib.parse.urlsplit(self.path).path == "/online/status.html":
+            self.send_connman_online(head=True)
+            return
+        super().do_HEAD()
+
     def log_message(self, format, *args):
         # 블랙박스 영상 주소의 토큰(?t=...)은 로그에 남기지 않는다
         msg = re.sub(r"([?&]t=)[^&\s\"]+", r"\1***", format % args)
@@ -4412,6 +4437,10 @@ class MediaHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/online/status.html":
+            self.send_connman_online()
+            return
 
         if (parsed.path.startswith("/api/manage/") or parsed.path.startswith("/api/dashcam/")) \
                 and not self.require_session():
