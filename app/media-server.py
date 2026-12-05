@@ -220,6 +220,161 @@ def get_recursive_files(root, rel_dir=""):
 
     return result
 
+
+# ---------------------------------------------------------------------
+# 블랙박스(TeslaCam) 보기
+#  - 차가 쓰고 있는 cam_disk.bin 은 직접 읽지 않는다. TeslaUSB 가 약 1시간마다
+#    읽기 전용 스냅샷을 만들고 /mutable/TeslaCam 에 링크로 보여 주므로, 그 링크만
+#    따라가서 읽는다 (링크 대상은 스냅샷 폴더 안이어야 한다).
+#  - 블랙박스 영상은 개인 정보라 PIN 확인(세션)이 있어야 볼 수 있다.
+# ---------------------------------------------------------------------
+TESLACAM_DIR = os.environ.get("GGOMT_TESLACAM_DIR", "/mutable/TeslaCam")
+TESLACAM_LINK_ROOTS = [
+    p for p in os.environ.get(
+        "GGOMT_TESLACAM_LINK_ROOTS", "/tmp/snapshots:/backingfiles/snapshots"
+    ).split(":") if p
+]
+DASHCAM_CATEGORIES = [
+    ("RecentClips", "최근 녹화"),
+    ("SavedClips", "저장한 영상"),
+    ("SentryClips", "센트리 모드"),
+]
+DASHCAM_FILE_EXTS = (".mp4", ".png")
+CLIP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})-([a-z_]+)\.mp4$")
+CAMERA_ORDER = ["front", "back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"]
+
+
+def _dashcam_roots():
+    return [os.path.realpath(TESLACAM_DIR)] + [os.path.realpath(p) for p in TESLACAM_LINK_ROOTS]
+
+
+def _in_dashcam_roots(real):
+    for root in _dashcam_roots():
+        try:
+            if os.path.commonpath([root, real]) == root:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def safe_dashcam_path(rel):
+    """TESLACAM_DIR 기준 상대 경로 → 실제 경로. 링크는 스냅샷 폴더 안으로만 허용."""
+    rel = rel.replace("\\", "/").strip("/")
+    parts = rel.split("/") if rel else []
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("잘못된 경로입니다.")
+    real = os.path.realpath(os.path.join(TESLACAM_DIR, *parts))
+    if _in_dashcam_roots(real):
+        return real
+    raise ValueError("허용되지 않은 경로입니다.")
+
+
+def _stamp_to_iso(stamp):
+    d, t = stamp.split("_")
+    return d + "T" + t.replace("-", ":")
+
+
+def _clip_names(dirpath):
+    """폴더 안의 블랙박스 영상(끊어진 링크 제외) 이름 목록."""
+    try:
+        names = os.listdir(dirpath)
+    except OSError:
+        return []
+    result = []
+    for n in names:
+        full = os.path.join(dirpath, n)
+        if (CLIP_RE.match(n) and os.path.isfile(full)
+                and _in_dashcam_roots(os.path.realpath(full))):
+            result.append(n)
+    return result
+
+
+def _read_event_json(dirpath):
+    try:
+        path = os.path.join(dirpath, "event.json")
+        if not os.path.isfile(path) or os.path.getsize(path) > 65536:
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        return {k: str(data[k]) for k in ("timestamp", "reason", "city", "camera") if k in data}
+    except Exception:
+        return {}
+
+
+def _event_summary(rel, dirpath, label=""):
+    stamps = sorted({CLIP_RE.match(n).group(1) for n in _clip_names(dirpath)})
+    if not stamps:
+        return None
+    info = _read_event_json(dirpath)
+    return {
+        "id": rel,
+        "name": label or os.path.basename(rel),
+        "start": _stamp_to_iso(stamps[0]),
+        "end": _stamp_to_iso(stamps[-1]),
+        "segments": len(stamps),
+        "time": info.get("timestamp") or _stamp_to_iso(stamps[-1]),
+        "reason": info.get("reason", ""),
+        "city": info.get("city", ""),
+        "thumb": os.path.isfile(os.path.join(dirpath, "thumb.png")),
+    }
+
+
+def list_dashcam_events():
+    base = TESLACAM_DIR
+    if not os.path.isdir(base):
+        return {"available": False, "categories": []}
+    labels = dict(DASHCAM_CATEGORIES)
+    names = [n for n in sorted(os.listdir(base)) if not n.startswith(".")]
+    order = [c for c, _ in DASHCAM_CATEGORIES if c in names] + [n for n in names if n not in labels]
+    categories = []
+    for cat in order:
+        cat_dir = os.path.join(base, cat)
+        if not os.path.isdir(cat_dir):
+            continue
+        events = []
+        # 영상이 카테고리 폴더 바로 아래에 있는 경우 (예전 RecentClips 방식)
+        ev = _event_summary(cat, cat_dir, labels.get(cat, cat))
+        if ev:
+            events.append(ev)
+        # 이벤트·날짜 폴더
+        for sub in os.listdir(cat_dir):
+            sub_dir = os.path.join(cat_dir, sub)
+            if sub.startswith(".") or not os.path.isdir(sub_dir):
+                continue
+            ev = _event_summary(cat + "/" + sub, sub_dir)
+            if ev:
+                events.append(ev)
+        events.sort(key=lambda e: e["time"], reverse=True)
+        categories.append({"name": cat, "label": labels.get(cat, cat), "events": events})
+    return {"available": True, "categories": categories}
+
+
+def dashcam_event_detail(rel):
+    parts = rel.replace("\\", "/").strip("/").split("/")
+    if not (1 <= len(parts) <= 2):
+        raise ValueError("잘못된 이벤트입니다.")
+    path = safe_dashcam_path(rel)
+    if not os.path.isdir(path):
+        raise FileNotFoundError("이벤트를 찾을 수 없습니다. 스냅샷이 정리되었을 수 있습니다.")
+    rel = "/".join(parts)
+    segs = {}
+    for name in _clip_names(path):
+        m = CLIP_RE.match(name)
+        segs.setdefault(m.group(1), {})[m.group(2)] = rel + "/" + name
+    found = {cam for cams in segs.values() for cam in cams}
+    cameras = [c for c in CAMERA_ORDER if c in found] + sorted(found - set(CAMERA_ORDER))
+    info = _read_event_json(path)
+    return {
+        "id": rel,
+        "cameras": cameras,
+        "segments": [{"start": _stamp_to_iso(s), "cams": segs[s]} for s in sorted(segs)],
+        "event": info,
+        "thumb": os.path.isfile(os.path.join(path, "thumb.png")),
+    }
+
 HTML_TEMPLATE = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>ggomtplayer</title><style>
@@ -903,7 +1058,7 @@ aside{
       <svg viewBox="0 0 24 24"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line><line x1="4" y1="4" x2="9" y2="9"></line></svg>
       <span>셔플</span>
     </button>
-    <button id="root-switch-btn" class="ctrl active" onclick="toggleMediaRoot()" title="음악과 동영상 폴더 전환">
+    <button id="root-switch-btn" class="ctrl active" onclick="toggleMediaRoot()" title="음악 → 동영상 → 블랙박스 전환">
       <span id="root-switch-label">음악 MP3</span>
     </button>
     <button id="media-type-btn" class="ctrl active" onclick="cycleMediaType()" title="미디어 필터 전환">
@@ -1215,9 +1370,13 @@ function updateRootButton() {
   label.textContent = mediaRoot === 'MV' ? '동영상 MV' : '음악 MP3';
 }
 
+// 음악 MP3 → 동영상 MV → 블랙박스 → (블랙박스 화면 위 버튼으로) 다시 음악
 function toggleMediaRoot() {
-  const nextRoot = mediaRoot === 'MV' ? 'mp3' : 'MV';
-  location.href = "/?root=" + encodeURIComponent(nextRoot);
+  if (mediaRoot === 'MV') {
+    location.href = "/dashcam";
+    return;
+  }
+  location.href = "/?root=MV";
 }
 
 async function loadServerSelection() {
@@ -2775,6 +2934,714 @@ startManager();
 
 
 
+DASHCAM_HTML = r"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ggomtplayer 블랙박스</title>
+<style>
+:root{
+  --bg:#000000;
+  --surface:#141416;
+  --btn:#222225;
+  --btn-hover:#2c2c30;
+  --border:#2e2e32;
+  --tesla-blue:#3e6ae1;
+  --text-primary:#f4f4f5;
+  --text-secondary:#8e8e93;
+  --text-muted:#5c5c61;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;margin:0;padding:0}
+[hidden]{display:none !important}
+html,body{height:100%;height:100dvh;max-height:100dvh}
+body{
+  background:var(--bg);
+  color:var(--text-primary);
+  font-family:"Gotham SSm",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+  letter-spacing:-0.01em;
+}
+header{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  background:var(--surface);
+  padding:10px 14px;
+  border-bottom:1px solid var(--border);
+  flex-shrink:0;
+}
+.group{display:flex;align-items:center;gap:6px}
+.ctrl,button,select{
+  height:42px;
+  padding:0 13px;
+  background:var(--btn);
+  color:var(--text-primary);
+  border:1px solid transparent;
+  border-radius:8px;
+  font-size:13px;
+  font-weight:500;
+  font-family:inherit;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  white-space:nowrap;
+  text-decoration:none;
+  transition:background .15s ease, color .15s ease;
+  user-select:none;
+}
+.ctrl:hover,button:hover{background:var(--btn-hover)}
+.ctrl:active,button:active{opacity:0.8}
+.ctrl.active,button.on,button.primary{background:var(--tesla-blue);color:#ffffff}
+select{padding:0 10px}
+.ctrl svg,button svg{
+  width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;
+  stroke-linecap:round;stroke-linejoin:round;flex-shrink:0;
+}
+.track-pill{
+  flex:1;
+  min-width:120px;
+  max-width:460px;
+  height:42px;
+  padding:0 14px;
+  background:#0c0c0e;
+  border:1px solid var(--border);
+  border-radius:8px;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  font-size:13px;
+  overflow:hidden;
+}
+.track-pill .dot{width:7px;height:7px;border-radius:50%;background:var(--tesla-blue);flex-shrink:0}
+.track-pill .name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.warnbar{
+  background:#3a2a0c;
+  color:#ffd58a;
+  border-bottom:1px solid #6b4c14;
+  padding:9px 14px;
+  font-size:13px;
+  line-height:1.45;
+  flex-shrink:0;
+}
+.warnbar a{color:#ffe2a8}
+.gate-wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:20px}
+.panel{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:12px;
+  padding:22px;
+  width:100%;
+  max-width:440px;
+}
+.panel h3{font-size:17px;margin-bottom:10px}
+.small{color:var(--text-secondary);font-size:12px;line-height:1.55}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+input.pin{
+  height:42px;background:#0c0c0e;color:#fff;border:1px solid var(--border);border-radius:8px;
+  padding:0 12px;font-size:18px;width:170px;letter-spacing:4px;font-family:inherit;
+}
+input.pin:focus{outline:none;border-color:var(--tesla-blue)}
+input.pin::placeholder{letter-spacing:0;font-size:14px;color:var(--text-muted)}
+.msg{margin-top:10px;color:#ff9b9b;font-size:13px;white-space:pre-wrap}
+.workspace{display:flex;flex:1;min-height:0;overflow:hidden;background:var(--bg)}
+#viewer{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;background:#000}
+#videos{flex:1;min-height:0;display:grid;gap:2px;background:#000}
+#videos.grid{grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr}
+#videos.single{grid-template-columns:1fr;grid-template-rows:1fr}
+.placeholder{
+  grid-column:1 / -1;grid-row:1 / -1;display:flex;align-items:center;justify-content:center;
+  color:var(--text-muted);font-size:14px;
+}
+.cell{position:relative;background:#000;cursor:pointer;min-height:0;overflow:hidden}
+.cell video{width:100%;height:100%;display:block;object-fit:contain;background:#000}
+.cam{
+  position:absolute;left:8px;top:8px;background:rgba(0,0,0,.6);color:#fff;
+  padding:3px 9px;border-radius:6px;font-size:11px;font-weight:600;letter-spacing:.02em;
+}
+.none{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:13px}
+.bar{
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+  padding:8px 12px;background:var(--surface);border-top:1px solid var(--border);flex-shrink:0;
+}
+#seek{flex:1;min-width:120px;accent-color:var(--tesla-blue);height:28px;cursor:pointer}
+.clock{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;min-width:74px;text-align:right}
+.seginfo{font-size:11px;color:var(--text-secondary);font-variant-numeric:tabular-nums;min-width:40px}
+.tools{
+  display:flex;align-items:center;gap:10px;padding:0 12px 10px;
+  background:var(--surface);flex-shrink:0;min-width:0;
+}
+.tabs{display:flex;gap:5px;flex-wrap:wrap}
+.tools .tabs button,.drawer-top .tabs button{height:32px;padding:0 10px;font-size:12px}
+.segs{display:flex;gap:4px;overflow-x:auto;flex:1;min-width:0;padding-bottom:2px}
+.segs button{height:32px;padding:0 9px;font-size:12px;flex-shrink:0;font-variant-numeric:tabular-nums}
+.segs::-webkit-scrollbar{height:4px}
+.segs::-webkit-scrollbar-thumb{background:#323236;border-radius:2px}
+aside{
+  width:340px;background:var(--surface);border-left:1px solid var(--border);
+  display:flex;flex-direction:column;overflow:hidden;
+}
+.drawer-top{padding:12px 12px 10px;border-bottom:1px solid var(--border)}
+#list{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:2px}
+#list::-webkit-scrollbar{width:4px}
+#list::-webkit-scrollbar-thumb{background:#323236;border-radius:2px}
+.ev{
+  min-height:56px;padding:8px 10px;border-radius:8px;cursor:pointer;
+  display:flex;align-items:center;gap:10px;transition:background .12s ease;
+}
+.ev:hover{background:var(--btn)}
+.ev.on{background:rgba(62,106,225,0.16)}
+.ev img{width:64px;height:48px;object-fit:cover;border-radius:6px;background:#0c0c0e;flex:0 0 64px}
+.evtime{font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
+.ev.on .evtime{color:#ffffff}
+.evsub{font-size:11px;color:var(--text-secondary);margin-top:3px;line-height:1.35}
+.empty{padding:40px 16px;text-align:center;font-size:13px;color:var(--text-muted);line-height:1.5}
+.drawer-foot{padding:10px 12px 12px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px}
+.drawer-foot button{height:36px}
+@media (orientation: portrait) and (max-width: 900px){
+  header{padding:8px 10px;gap:6px;flex-wrap:wrap}
+  header .group{flex-wrap:wrap;gap:5px}
+  .ctrl,button,select{height:36px;padding:0 9px;font-size:12px}
+  .track-pill{order:3;flex:1 1 100%;max-width:100%;height:36px}
+  .workspace{flex-direction:column}
+  #viewer{flex:none;height:58%;min-height:260px}
+  .tools{flex-wrap:wrap}
+  aside{width:100%;flex:1;border-left:none;border-top:1px solid var(--border)}
+}
+@media (orientation: landscape) and (max-width: 860px){
+  header{padding:8px 10px;gap:6px}
+  .ctrl,button,select{padding:0 9px;font-size:12px}
+  aside{width:40%;min-width:230px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="group">
+    <a class="ctrl" href="/?root=mp3">음악 MP3</a>
+    <a class="ctrl" href="/?root=MV">동영상 MV</a>
+    <a class="ctrl active" href="/dashcam">블랙박스</a>
+  </div>
+  <div class="track-pill">
+    <span class="dot"></span>
+    <span id="evTitle" class="name">목록에서 영상을 고르세요</span>
+  </div>
+  <div class="group">
+    <button onclick="start()" title="목록 새로고침">
+      <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
+      <span>새로고침</span>
+    </button>
+  </div>
+</header>
+<div id="defaultPinWarn" class="warnbar" hidden>
+  ⚠️ 기본 PIN(123456)을 쓰고 있습니다. 핫스팟에는 비밀번호가 없어서, 차 근처의 누구나 이 PIN 으로
+  블랙박스 영상을 볼 수 있습니다. <a href="/manage">파일 관리</a> 의 <b>PIN 변경</b> 에서 바꿔 주세요.
+</div>
+<div id="gate" class="gate-wrap" hidden>
+  <div class="panel">
+    <h3>PIN 입력</h3>
+    <div class="small">
+      블랙박스 영상은 PIN 을 입력해야 볼 수 있습니다 (파일 관리와 같은 PIN).<br>
+      처음 설치했을 때 PIN 은 <b>123456</b> 입니다.
+    </div>
+    <form class="row" style="margin-top:14px" onsubmit="submitPin(event)">
+      <input id="pinInput" class="pin" type="password" inputmode="numeric" pattern="[0-9]*"
+        maxlength="6" autocomplete="off" placeholder="숫자 6자리">
+      <button class="primary" type="submit">확인</button>
+    </form>
+    <div id="pinMsg" class="msg"></div>
+  </div>
+</div>
+<div id="app" class="workspace" hidden>
+  <section id="viewer">
+    <div id="videos" class="single"><div class="placeholder">오른쪽 목록에서 영상을 고르세요</div></div>
+    <div class="bar">
+      <button onclick="prevSeg()" title="이전 1분">
+        <svg viewBox="0 0 24 24"><polygon points="19 20 9 12 19 4 19 20"></polygon><line x1="5" y1="19" x2="5" y2="5"></line></svg>
+      </button>
+      <button onclick="skip(-10)" title="10초 뒤로">-10초</button>
+      <button id="playBtn" class="primary" onclick="togglePlay()">▶ 재생</button>
+      <button onclick="skip(10)" title="10초 앞으로">+10초</button>
+      <button onclick="nextSeg(true)" title="다음 1분">
+        <svg viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"></polygon><line x1="19" y1="5" x2="19" y2="19"></line></svg>
+      </button>
+      <input id="seek" type="range" min="0" max="1000" value="0">
+      <span id="clock" class="clock"></span>
+      <span id="segInfo" class="seginfo"></span>
+      <select id="speed" onchange="applySpeed()" title="재생 속도">
+        <option value="1">1배속</option>
+        <option value="2">2배속</option>
+        <option value="4">4배속</option>
+        <option value="0.5">0.5배속</option>
+      </select>
+    </div>
+    <div class="tools">
+      <div id="camBtns" class="tabs"></div>
+      <div id="segs" class="segs" title="1분 단위 영상 (★ 이벤트가 일어난 시각)"></div>
+    </div>
+  </section>
+  <aside>
+    <div class="drawer-top">
+      <div id="cats" class="tabs"></div>
+    </div>
+    <div id="list"></div>
+    <div class="drawer-foot">
+      <div class="small">
+        TeslaUSB 가 약 1시간마다 차의 녹화를 가져옵니다. 방금 녹화한 장면은 아직 안 보일 수 있습니다.
+        ★ 는 이벤트가 일어난 시각입니다. 차 화면에서는 주차 중에만 재생됩니다.
+      </div>
+    </div>
+  </aside>
+</div>
+<script>
+const TOKEN_KEY = "ggomt_manage_token";
+let authToken = sessionStorage.getItem(TOKEN_KEY) || "";
+const CAM_LABEL = {
+  front: "전방", back: "후방", left_repeater: "왼쪽", right_repeater: "오른쪽",
+  left_pillar: "왼쪽 필러", right_pillar: "오른쪽 필러"
+};
+const GRID_CAMS = ["front", "back", "left_repeater", "right_repeater"];
+let categories = [];
+let curCat = "";
+let ev = null;        // 고른 이벤트(서버의 상세 정보)
+let segIdx = 0;       // 지금 1분 영상 번호
+let view = "grid";    // "grid" 또는 카메라 이름
+let cells = {};       // 카메라 → {wrap, v, none}
+let loadSeq = 0;
+let seeking = false;
+
+function $(id){ return document.getElementById(id); }
+
+function setToken(token){
+  authToken = token || "";
+  if(authToken) sessionStorage.setItem(TOKEN_KEY, authToken);
+  else sessionStorage.removeItem(TOKEN_KEY);
+}
+
+function showGate(message){
+  setToken("");
+  stopAll();
+  $("app").hidden = true;
+  $("defaultPinWarn").hidden = true;
+  $("evTitle").textContent = "PIN 을 입력하세요";
+  $("gate").hidden = false;
+  $("pinMsg").textContent = message || "";
+  $("pinInput").value = "";
+  $("pinInput").focus();
+}
+
+async function readJson(r){
+  try{ return await r.json(); }catch(e){ return {}; }
+}
+
+async function apiFetch(url){
+  const r = await fetch(url, {headers: {"X-GGOMT-Token": authToken}});
+  if(r.status === 401){
+    showGate("PIN 을 다시 입력해 주세요.");
+    throw new Error("PIN 확인이 필요합니다.");
+  }
+  return r;
+}
+
+async function submitPin(e){
+  e.preventDefault();
+  const pin = $("pinInput").value.trim();
+  if(!/^[0-9]{6}$/.test(pin)){ $("pinMsg").textContent = "PIN 은 숫자 6자리입니다."; return; }
+  $("pinMsg").textContent = "확인 중...";
+  try{
+    const r = await fetch("/api/pin/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({pin: pin})
+    });
+    const d = await readJson(r);
+    if(!r.ok){
+      $("pinMsg").textContent = d.error || "PIN 을 확인하지 못했습니다.";
+      $("pinInput").value = "";
+      $("pinInput").focus();
+      return;
+    }
+    $("pinMsg").textContent = "";
+    setToken(d.token);
+    start();
+  }catch(err){
+    $("pinMsg").textContent = "네트워크 오류: " + err.message;
+  }
+}
+
+function fileUrl(rel){
+  return "/dashcam/" + rel.split("/").map(encodeURIComponent).join("/") +
+    "?t=" + encodeURIComponent(authToken);
+}
+
+function parseTime(s){
+  const m = /(\d{4})-(\d{2})-(\d{2})[T_](\d{2})[-:](\d{2})[-:](\d{2})/.exec(s || "");
+  if(!m) return null;
+  return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+}
+function pad(n){ return String(n).padStart(2, "0"); }
+function fmtClock(d){ return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
+function fmtDay(d){ return (d.getMonth() + 1) + "/" + d.getDate() + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()); }
+
+function reasonLabel(r){
+  if(!r) return "";
+  if(r.indexOf("sentry_aware_object_detection") === 0) return "센트리: 주변 움직임";
+  if(r.indexOf("sentry_aware_accel") === 0) return "센트리: 충격 감지";
+  if(r.indexOf("sentry") === 0) return "센트리";
+  if(r.indexOf("user_interaction_honk") === 0) return "경적으로 저장";
+  if(r.indexOf("user_interaction") === 0) return "직접 저장";
+  if(r.indexOf("vehicle_auto_emergency_braking") === 0) return "긴급 제동";
+  return r;
+}
+
+async function start(){
+  if(!authToken){ showGate(""); return; }
+  $("gate").hidden = true;
+  $("app").hidden = false;
+  $("list").innerHTML = '<div class="empty">불러오는 중...</div>';
+  try{
+    const r = await apiFetch("/api/dashcam/events");
+    const d = await readJson(r);
+    if(!r.ok) throw new Error(d.error || "목록을 불러오지 못했습니다.");
+    $("defaultPinWarn").hidden = !d.is_default;
+    categories = d.categories || [];
+    if(!d.available){
+      $("cats").innerHTML = "";
+      $("list").innerHTML = '<div class="empty">TeslaUSB 의 블랙박스 폴더(/mutable/TeslaCam)를 찾지 못했습니다.</div>';
+      return;
+    }
+    if(!categories.some(c => c.name === curCat)){
+      const first = categories.find(c => c.events.length) || categories[0];
+      curCat = first ? first.name : "";
+    }
+    renderCats();
+    renderList();
+  }catch(e){
+    if($("gate").hidden) $("list").innerHTML = "";
+    if($("gate").hidden) $("list").textContent = "오류: " + e.message;
+  }
+}
+
+function renderCats(){
+  const box = $("cats");
+  box.innerHTML = "";
+  categories.forEach(c => {
+    const b = document.createElement("button");
+    b.textContent = c.label + " (" + c.events.length + ")";
+    if(c.name === curCat) b.className = "on";
+    b.onclick = () => { curCat = c.name; renderCats(); renderList(); };
+    box.appendChild(b);
+  });
+}
+
+function renderList(){
+  const box = $("list");
+  box.innerHTML = "";
+  const cat = categories.find(c => c.name === curCat);
+  if(!cat || !cat.events.length){
+    box.innerHTML = '<div class="empty">아직 가져온 영상이 없습니다.</div>';
+    return;
+  }
+  cat.events.forEach(e => {
+    const item = document.createElement("div");
+    item.className = "ev" + (ev && ev.id === e.id ? " on" : "");
+    if(e.thumb){
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.alt = "";
+      img.src = fileUrl(e.id + "/thumb.png");
+      item.appendChild(img);
+    }
+    const txt = document.createElement("div");
+    const t = parseTime(e.time);
+    const title = document.createElement("div");
+    title.className = "evtime";
+    title.textContent = t ? fmtDay(t) : e.name;
+    const sub = document.createElement("div");
+    sub.className = "evsub";
+    sub.textContent = [reasonLabel(e.reason), e.city, "약 " + e.segments + "분"].filter(Boolean).join(" · ");
+    txt.appendChild(title);
+    txt.appendChild(sub);
+    item.appendChild(txt);
+    item.onclick = () => openEvent(e.id);
+    box.appendChild(item);
+  });
+}
+
+async function openEvent(id){
+  stopAll();
+  $("evTitle").textContent = "불러오는 중...";
+  let d;
+  try{
+    const r = await apiFetch("/api/dashcam/event?id=" + encodeURIComponent(id));
+    d = await readJson(r);
+    if(!r.ok) throw new Error(d.error || "영상을 불러오지 못했습니다.");
+  }catch(e){
+    $("evTitle").textContent = "오류: " + e.message;
+    return;
+  }
+  ev = d;
+  renderList();
+  if(!ev.segments.length){
+    $("evTitle").textContent = "재생할 영상이 없습니다.";
+    $("videos").innerHTML = "";
+    cells = {};
+    return;
+  }
+  buildCells();
+  renderCamButtons();
+
+  // 이벤트 시각이 있으면 15초 전부터, 없으면 처음부터
+  let idx = 0, offset = 0;
+  const et = parseTime(ev.event.timestamp);
+  if(et){
+    const target = new Date(et.getTime() - 15000);
+    ev.segments.forEach((s, i) => {
+      const st = parseTime(s.start);
+      if(st && st <= target){ idx = i; offset = (target - st) / 1000; }
+    });
+    offset = Math.min(Math.max(offset, 0), 55);
+  }
+  const cat = categories.find(c => c.name === ev.id.split("/")[0]);
+  const t0 = et || parseTime(ev.segments[0].start);
+  $("evTitle").textContent = [cat ? cat.label : "", t0 ? fmtDay(t0) : "",
+    reasonLabel(ev.event.reason), ev.event.city].filter(Boolean).join(" · ");
+  loadSegment(idx, offset, true);
+  if(window.innerWidth < 800) $("viewer").scrollIntoView({behavior: "smooth"});
+}
+
+function buildCells(){
+  const box = $("videos");
+  box.innerHTML = "";
+  cells = {};
+  ev.cameras.forEach(cam => {
+    const wrap = document.createElement("div");
+    wrap.className = "cell";
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.setAttribute("playsinline", "");
+    v.preload = "metadata";
+    const lab = document.createElement("span");
+    lab.className = "cam";
+    lab.textContent = CAM_LABEL[cam] || cam;
+    const none = document.createElement("div");
+    none.className = "none";
+    none.textContent = "이 시간의 영상 없음";
+    none.hidden = true;
+    wrap.appendChild(v);
+    wrap.appendChild(lab);
+    wrap.appendChild(none);
+    // 4분할에서 화면을 누르면 그 카메라만 크게
+    wrap.onclick = () => { if(view === "grid") setView(cam); };
+    v.addEventListener("timeupdate", () => { if(v === master()) onTime(); });
+    v.addEventListener("ended", () => { if(v === master()) nextSeg(true); });
+    v.addEventListener("play", updatePlayBtn);
+    v.addEventListener("pause", updatePlayBtn);
+    box.appendChild(wrap);
+    cells[cam] = {wrap: wrap, v: v, none: none};
+  });
+  if(view !== "grid" && !cells[view]) view = "grid";
+}
+
+function activeCams(){
+  if(!ev) return [];
+  if(view !== "grid") return cells[view] ? [view] : [];
+  const g = GRID_CAMS.filter(c => cells[c]);
+  return g.length ? g : ev.cameras.slice(0, 4);
+}
+
+function activeVideos(){
+  return activeCams().map(c => cells[c].v).filter(v => v.getAttribute("src"));
+}
+
+function master(){
+  const cams = activeCams();
+  const seg = ev && ev.segments[segIdx];
+  for(const c of cams){
+    if(seg && seg.cams[c]) return cells[c].v;
+  }
+  return cams.length ? cells[cams[0]].v : null;
+}
+
+function speed(){ return parseFloat($("speed").value) || 1; }
+
+function loadSegment(idx, offset, play){
+  if(!ev || idx < 0 || idx >= ev.segments.length) return;
+  segIdx = idx;
+  const seg = ev.segments[idx];
+  const act = activeCams();
+  const myLoad = ++loadSeq;
+  const startAt = offset || 0;
+  $("videos").className = view === "grid" ? "grid" : "single";
+  Object.keys(cells).forEach(cam => {
+    const c = cells[cam];
+    const on = act.indexOf(cam) >= 0;
+    c.wrap.hidden = !on;
+    if(!on || !seg.cams[cam]){
+      c.v.onloadedmetadata = null;
+      c.v.pause();
+      c.v.removeAttribute("src");
+      c.v.load();
+      c.none.hidden = !on;
+      return;
+    }
+    c.none.hidden = true;
+    c.v.defaultPlaybackRate = speed();
+    c.v.onloadedmetadata = () => {
+      if(myLoad !== loadSeq) return;
+      if(startAt > 0) c.v.currentTime = Math.min(startAt, Math.max((c.v.duration || 60) - 1, 0));
+      c.v.playbackRate = speed();
+      if(play) c.v.play().catch(() => {});
+      if(c.v === master()) onTime();
+    };
+    c.v.src = fileUrl(seg.cams[cam]);
+  });
+  renderSegs();
+  onTime();
+  updatePlayBtn();
+}
+
+function stopAll(){
+  Object.keys(cells).forEach(cam => {
+    const v = cells[cam].v;
+    v.onloadedmetadata = null;
+    v.pause();
+    v.removeAttribute("src");
+    v.load();
+  });
+}
+
+function setView(next){
+  if(!ev) return;
+  const m = master();
+  const t = m ? m.currentTime : 0;
+  const playing = m ? !m.paused : false;
+  view = next;
+  renderCamButtons();
+  loadSegment(segIdx, t, playing);
+}
+
+function renderCamButtons(){
+  const box = $("camBtns");
+  box.innerHTML = "";
+  const opts = [["grid", "4분할"]].concat(ev.cameras.map(c => [c, CAM_LABEL[c] || c]));
+  opts.forEach(o => {
+    const b = document.createElement("button");
+    b.textContent = o[1];
+    if(o[0] === view) b.className = "on";
+    b.onclick = () => setView(o[0]);
+    box.appendChild(b);
+  });
+}
+
+function renderSegs(){
+  const box = $("segs");
+  box.innerHTML = "";
+  if(!ev) return;
+  const et = parseTime(ev.event.timestamp);
+  ev.segments.forEach((s, i) => {
+    const st = parseTime(s.start);
+    const nx = i + 1 < ev.segments.length ? parseTime(ev.segments[i + 1].start) : null;
+    const hasEvent = et && st && et >= st && (!nx || et < nx);
+    const b = document.createElement("button");
+    b.textContent = (hasEvent ? "★ " : "") + (st ? pad(st.getHours()) + ":" + pad(st.getMinutes()) : s.start);
+    if(i === segIdx) b.className = "on";
+    b.onclick = () => loadSegment(i, 0, true);
+    box.appendChild(b);
+  });
+}
+
+function onTime(){
+  const m = master();
+  const seg = ev && ev.segments[segIdx];
+  if(!m || !seg) return;
+  const dur = m.duration || 60;
+  if(!seeking) $("seek").value = Math.round((m.currentTime / dur) * 1000) || 0;
+  const st = parseTime(seg.start);
+  $("clock").textContent = st ? fmtClock(new Date(st.getTime() + m.currentTime * 1000)) : "";
+  $("segInfo").textContent = (segIdx + 1) + " / " + ev.segments.length;
+}
+
+function updatePlayBtn(){
+  const m = master();
+  $("playBtn").textContent = (m && !m.paused) ? "⏸ 일시정지" : "▶ 재생";
+}
+
+function togglePlay(){
+  const m = master();
+  if(!m) return;
+  const vs = activeVideos();
+  if(m.paused) vs.forEach(v => v.play().catch(() => {}));
+  else vs.forEach(v => v.pause());
+}
+
+function skip(sec){
+  const m = master();
+  if(!m) return;
+  let t = m.currentTime + sec;
+  if(m.duration && t >= m.duration - 0.2){ nextSeg(!m.paused); return; }
+  if(t < 0) t = 0;
+  activeVideos().forEach(v => { v.currentTime = t; });
+}
+
+function nextSeg(play){
+  if(ev && segIdx + 1 < ev.segments.length) loadSegment(segIdx + 1, 0, play);
+  else updatePlayBtn();
+}
+
+function prevSeg(){
+  const m = master();
+  if(ev && segIdx > 0) loadSegment(segIdx - 1, 0, m ? !m.paused : true);
+}
+
+function applySpeed(){
+  const s = speed();
+  activeVideos().forEach(v => { v.playbackRate = s; });
+}
+
+$("seek").addEventListener("input", () => {
+  seeking = true;
+  const m = master();
+  const seg = ev && ev.segments[segIdx];
+  if(!m || !seg) return;
+  const st = parseTime(seg.start);
+  const t = ($("seek").value / 1000) * (m.duration || 60);
+  if(st) $("clock").textContent = fmtClock(new Date(st.getTime() + t * 1000));
+});
+$("seek").addEventListener("change", () => {
+  const m = master();
+  seeking = false;
+  if(!m) return;
+  const t = ($("seek").value / 1000) * (m.duration || 60);
+  activeVideos().forEach(v => { v.currentTime = Math.min(t, Math.max((v.duration || 60) - 0.2, 0)); });
+});
+
+// 여러 카메라를 기준 화면(master)에 맞춰 함께 재생
+setInterval(() => {
+  const m = master();
+  if(!m || !ev) return;
+  activeCams().forEach(cam => {
+    const v = cells[cam].v;
+    if(v === m || !v.getAttribute("src") || v.readyState < 1) return;
+    if(Math.abs(v.currentTime - m.currentTime) > 0.4) v.currentTime = m.currentTime;
+    if(m.paused && !v.paused) v.pause();
+    if(!m.paused && v.paused && !v.ended) v.play().catch(() => {});
+  });
+}, 500);
+
+start();
+</script>
+</body>
+</html>
+"""
+
+
 def decode_subtitle_file(path):
     with open(path, "rb") as f:
         raw = f.read()
@@ -2953,6 +3820,17 @@ class MediaHandler(SimpleHTTPRequestHandler):
         decoded = urllib.parse.unquote(parsed.path)
         parts = decoded.strip("/").split("/")
 
+        if len(parts) >= 2 and parts[0] == "dashcam":
+            # 블랙박스 영상·썸네일 (PIN 확인은 send_head 에서)
+            rel_parts = parts[1:]
+            if (any(p in ("", ".", "..") or "\\" in p for p in rel_parts)
+                    or not rel_parts[-1].lower().endswith(DASHCAM_FILE_EXTS)):
+                return os.path.join(LIBRARY_DIR, "__not_found__")
+            try:
+                return safe_dashcam_path("/".join(rel_parts))
+            except Exception:
+                return os.path.join(LIBRARY_DIR, "__not_found__")
+
         if len(parts) < 2 or parts[0] not in ("MV", "mp3"):
             return os.path.join(LIBRARY_DIR, "__not_found__")
 
@@ -2980,7 +3858,18 @@ class MediaHandler(SimpleHTTPRequestHandler):
         except Exception:
             return os.path.join(LIBRARY_DIR, "__not_found__")
 
+    def log_message(self, format, *args):
+        # 블랙박스 영상 주소의 토큰(?t=...)은 로그에 남기지 않는다
+        msg = re.sub(r"([?&]t=)[^&\s\"]+", r"\1***", format % args)
+        super().log_message("%s", msg)
+
     def send_head(self):
+        split = urllib.parse.urlsplit(self.path)
+        if split.path.startswith("/dashcam/"):
+            token = urllib.parse.parse_qs(split.query).get("t", [""])[0]
+            if not session_valid(token):
+                self.send_error(401, "PIN required")
+                return None
         path = self.translate_path(self.path)
         if not os.path.isfile(path):
             self.send_error(404, "File not found")
@@ -3062,7 +3951,7 @@ class MediaHandler(SimpleHTTPRequestHandler):
             return True
         # 업로드 본문을 읽지 않고 거절하므로 연결을 닫는다
         self.close_connection = True
-        self.send_json(401, {"error": "PIN 을 입력해야 파일 관리를 쓸 수 있습니다.", "need_pin": True})
+        self.send_json(401, {"error": "PIN 을 입력해야 쓸 수 있습니다.", "need_pin": True})
         return False
 
     def handle_pin_login(self):
@@ -3524,11 +4413,39 @@ class MediaHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if parsed.path.startswith("/api/manage/") and not self.require_session():
+        if (parsed.path.startswith("/api/manage/") or parsed.path.startswith("/api/dashcam/")) \
+                and not self.require_session():
             return
 
         if parsed.path == "/api/manage/pin":
             self.send_json(200, {"is_default": pin_is_default()})
+            return
+
+        if parsed.path == "/dashcam":
+            body = DASHCAM_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path == "/api/dashcam/events":
+            try:
+                data = list_dashcam_events()
+                data["is_default"] = pin_is_default()
+                self.send_json(200, data)
+            except Exception as e:
+                self.send_json(500, {"error": str(e)})
+            return
+
+        if parsed.path == "/api/dashcam/event":
+            try:
+                self.send_json(200, dashcam_event_detail(qs.get("id", [""])[0]))
+            except FileNotFoundError as e:
+                self.send_json(404, {"error": str(e)})
+            except Exception as e:
+                self.send_json(400, {"error": str(e)})
             return
 
         if parsed.path == "/manage":
