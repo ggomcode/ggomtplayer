@@ -84,6 +84,46 @@ def read_netlog(limit=300_000):
     return data.decode("utf-8", "replace")
 
 
+# ---------------------------------------------------------------------
+# 테슬라의 두 번째 인터넷 확인
+#  차는 connman 확인을 통과한 뒤 www.google.com·www.microsoft.com·www.apple.com·
+#  www.tesla.com 의 80번에 접속해 보고, 실패하면 약 30초 뒤 핫스팟을 떠난다
+#  (2026-12 진단 기록). 핫스팟 DNS 가 이 이름들을 Pi 로 알려 주고 여기서 답한다.
+#  중국 본토 판매 차량용 이름(baidu·qq·tesla.cn)도 같다 (DashPlay 참고).
+#  휴대폰의 인터넷 확인도 이 이름들을 쓸 수 있으므로, DHCP 이름이 Tesla 로 시작하는
+#  기기(차)에만 답한다.
+# ---------------------------------------------------------------------
+PROBE_HOSTS = {
+    "www.google.com", "www.microsoft.com", "www.apple.com", "www.tesla.com",
+    "www.baidu.com", "www.baidu.cn", "www.qq.com", "www.tesla.cn",
+}
+# 휴대폰·PC 운영체제의 인터넷 확인 주소: 누구인지 모르면 답하지 않는다
+OS_PROBE_PATHS = {
+    "/generate_204", "/gen_204", "/library/test/success.html", "/hotspot-detect.html",
+    "/connecttest.txt", "/ncsi.txt", "/success.txt", "/canonical.html",
+}
+LEASES_GLOB = os.environ.get("GGOMT_LEASES", "/var/lib/NetworkManager/dnsmasq-*.leases")
+
+
+def is_tesla_client(ip):
+    """핫스팟 DHCP 임대 기록으로 차인지 판단. True/False, 임대 파일이 없으면 None."""
+    import glob
+    files = glob.glob(LEASES_GLOB)
+    if not files:
+        return None
+    for p in files:
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    # 만료시각 MAC IP 이름 클라이언트ID
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[2] == ip:
+                        return parts[3].lower().startswith("tesla")
+        except OSError:
+            pass
+    return False
+
+
 def clear_netlog():
     with _netlog_lock:
         for p in (NETLOG_OLD, NETLOG_FILE):
@@ -2857,7 +2897,8 @@ async function submitPin(e){
     syncAutoConvertControl();
     refresh();
   }catch(err){
-    msg.textContent = "네트워크 오류: " + err.message;
+    msg.textContent = "Pi 에 연결하지 못했습니다 (" + err.message + "). " +
+      "핫스팟(Wi-Fi)에 연결되어 있는지 확인하고 다시 시도하세요.";
   }
 }
 
@@ -3736,7 +3777,9 @@ async function submitPin(e){
     setToken(d.token);
     start();
   }catch(err){
-    $("pinMsg").textContent = "네트워크 오류: " + err.message;
+    // 요청이 Pi 에 닿지 못한 경우 (차가 핫스팟을 떠나 다른 Wi-Fi·LTE 로 옮긴 경우가 대부분)
+    $("pinMsg").textContent = "Pi 에 연결하지 못했습니다 (" + err.message + "). " +
+      "차가 핫스팟(Wi-Fi)에 연결되어 있는지 확인하고 다시 시도하세요.";
   }
 }
 
@@ -4331,11 +4374,46 @@ class MediaHandler(SimpleHTTPRequestHandler):
     #  응답 뒤 연결을 바로 닫아야 한다 (안 닫으면 차가 기다리다 핫스팟을 끊는다).
     CONNMAN_BODY = b"<html>\n<head>\n</head>\n<body>\n</body>\n</html>\n\n"
 
-    def note_client(self, what):
+    def note_client(self, what, path=None):
         """진단 기록: 누가(주소) 어떤 이름(Host)으로, 어떤 프로그램(User-Agent)으로 왔는지"""
-        netlog(what, "%s %s host=%s ua=%s" % (
+        netlog(what, "%s %s host=%s%s ua=%s" % (
             self.client_address[0], self.command, self.headers.get("Host", "-"),
+            (" path=" + path) if path else "",
             (self.headers.get("User-Agent") or "-")[:120]))
+
+    def handle_probe_host(self, head=False):
+        """테슬라의 두 번째 인터넷 확인(인기 사이트 80번 접속)에 답한다.
+        차가 아닌 기기(휴대폰)에는 답하지 않고 연결만 끊는다: 휴대폰이 인터넷이 있다고
+        믿거나 로그인 화면(캡티브 포털)을 띄우지 않게. 처리했으면 True."""
+        host = (self.headers.get("Host") or "").split(":")[0].strip().lower().rstrip(".")
+        if host not in PROBE_HOSTS:
+            return False
+        path = urllib.parse.urlsplit(self.path).path
+        self.close_connection = True
+        tesla = is_tesla_client(self.client_address[0])
+        if tesla is False or (tesla is None and path in OS_PROBE_PATHS):
+            self.note_client("확인무시", path)
+            return True
+        self.note_client("인터넷확인", path)
+        if path in ("/generate_204", "/gen_204"):
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return True
+        if path in ("/library/test/success.html", "/hotspot-detect.html"):
+            body = b"<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"
+        else:
+            body = b"<html><body>online</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+        return True
 
     def send_connman_online(self, head=False):
         self.note_client("인터넷확인")
@@ -4351,6 +4429,8 @@ class MediaHandler(SimpleHTTPRequestHandler):
             self.wfile.write(self.CONNMAN_BODY)
 
     def do_HEAD(self):
+        if self.handle_probe_host(head=True):
+            return
         if urllib.parse.urlsplit(self.path).path == "/online/status.html":
             self.send_connman_online(head=True)
             return
@@ -4936,6 +5016,9 @@ class MediaHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if self.handle_probe_host():
+            return
 
         if parsed.path == "/online/status.html":
             self.send_connman_online()

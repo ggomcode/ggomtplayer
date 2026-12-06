@@ -78,7 +78,7 @@ def journal_line(entry):
         return
     ident = entry.get("SYSLOG_IDENTIFIER", "")
 
-    if "ggomt-fwd" in msg:
+    if "ggomt-fwd" in msg or "ggomt-in" in msg:
         f = dict(FWD_RE.findall(msg))
         dst = f.get("DST", "?")
         if "DPT" in f:

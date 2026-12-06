@@ -532,13 +532,25 @@ EOF
   # 인터넷이 있는지 확인하고, 실패하면 핫스팟을 버리고 LTE 로 돌아간다. 그래서 핫스팟 DNS 가
   # 이 이름을 CAR_IP 로 답하고, 방화벽이 CAR_IP 의 80·$PORT 번 요청을 플레이어로 돌리면,
   # 플레이어가 "online" 으로 응답한다. 차 브라우저도 http://CAR_IP 로 플레이어를 연다.
-  # (휴대폰용 확인 주소는 흉내 내지 않는다: 휴대폰이 인터넷이 있다고 믿으면 연결된 동안
+  # 차는 이어서 www.google.com 등 인기 사이트의 80번에 접속해 보고, 실패하면 약 30초 뒤
+  # 핫스팟을 떠난다. 이 이름들도 CAR_IP 로 알려 주되, 플레이어는 DHCP 이름이 Tesla 로
+  # 시작하는 기기(차)에만 답한다.
+  # (휴대폰용 확인은 흉내 내지 않는다: 휴대폰이 인터넷이 있다고 믿으면 연결된 동안
   #  다른 앱의 인터넷이 끊긴다.)
   mkdir -p "$DNSMASQ_SHARED_DIR"
   cat > "$DNSMASQ_SHARED_DIR/ggomtplayer.conf" <<EOF
 # ggomtplayer: 테슬라 인터넷 확인 주소를 Pi 로 (미국·한국 등 / 중국 본토 판매 차량)
 address=/connman.vn.tesla.services/$CAR_IP
 address=/connman.vn.cloud.tesla.cn/$CAR_IP
+# 두 번째 확인: 차가 이 사이트들의 80번에 접속해 본다 (플레이어가 차에게만 답함)
+address=/www.google.com/$CAR_IP
+address=/www.microsoft.com/$CAR_IP
+address=/www.apple.com/$CAR_IP
+address=/www.tesla.com/$CAR_IP
+address=/www.baidu.com/$CAR_IP
+address=/www.baidu.cn/$CAR_IP
+address=/www.qq.com/$CAR_IP
+address=/www.tesla.cn/$CAR_IP
 # 차가 어떤 주소를 찾는지 기록 (sudo journalctl -u NetworkManager | grep query)
 log-queries
 EOF
@@ -573,8 +585,9 @@ table inet ggomtplayer {
 EOF
   # 진단 기록용: 막힌 바깥 접속을 커널 로그에 (분당 30개까지). 커널이 log 를 못 써도
   # 방화벽 자체는 그대로 켜지도록 따로 불러온다.
-  cat > /etc/ggomtplayer-firewall-log.nft <<'EOF'
+  cat > /etc/ggomtplayer-firewall-log.nft <<EOF
 insert rule inet ggomtplayer forward iifname "ap0" ct state new limit rate 30/minute burst 30 packets log prefix "ggomt-fwd " level info
+insert rule inet ggomtplayer input iifname "ap0" ct state new tcp dport != { 53, $PORT } limit rate 30/minute burst 30 packets log prefix "ggomt-in " level info
 EOF
   NFT=$(command -v nft)
   cat > /etc/systemd/system/ggomtplayer-firewall.service <<EOF
